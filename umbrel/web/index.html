@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XMR LLARP Snode</title>
+<link rel="icon" href="icon.svg">
+<style>
+  :root {
+    --bg: #121314; --surface: #1b1c1e; --surface-2: #232427; --line: #2e3034;
+    --text: #e8e8e8; --text-2: #a3a6ab; --orange: #ff6600; --amber: #f2a541; --green: #6fb34c;
+    --red: #e5534b; --ember: linear-gradient(90deg, #ff6600, #f2a541 50%, #6fb34c);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header img { width: 34px; height: 34px; }
+  header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  header h1 .x { color: var(--orange); } header h1 .l { color: var(--green); }
+  header .net { margin-left: auto; padding: 3px 10px; border-radius: 99px; background: var(--surface-2); color: var(--text-2); font-size: 12px; }
+  .rule { height: 2px; background: var(--ember); }
+  main { max-width: 980px; margin: 0 auto; padding: 18px 16px 40px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-2); margin: 0 0 8px; font-weight: 600; }
+  .big { font-size: 18px; font-weight: 600; }
+  .money { color: var(--orange); }
+  .net-c { color: var(--green); }
+  .sub { color: var(--text-2); font-size: 12px; }
+  .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12px; word-break: break-all; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--text-2); }
+  .dot.ok { background: var(--green); } .dot.bad { background: var(--red); } .dot.wait { background: var(--amber); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .kv { display: grid; grid-template-columns: 120px 1fr; gap: 3px 10px; margin-top: 8px; font-size: 13px; }
+  .kv .k { color: var(--text-2); }
+  button { background: var(--surface-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--text-2); }
+  button.primary { background: var(--orange); border-color: var(--orange); color: #fff; font-weight: 600; }
+  button.green { background: var(--green); border-color: var(--green); color: #0d1a07; font-weight: 600; }
+  button.danger { color: var(--red); border-color: var(--red); background: none; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea, select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font: inherit; }
+  textarea { width: 100%; min-height: 70px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  label { display: block; font-size: 11px; color: var(--text-2); text-transform: uppercase; letter-spacing: .06em; margin: 10px 0 4px; }
+  .wide { grid-column: 1 / -1; }
+  .warn { border-color: var(--amber); }
+  .warn h2 { color: var(--amber); }
+  .err { color: var(--red); font-size: 12px; margin-top: 6px; }
+  .bar { height: 8px; border-radius: 99px; background: var(--surface-2); overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; background: var(--ember); }
+  .tabs { display: flex; gap: 4px; margin-top: 10px; }
+  .tabs button { border-radius: 8px 8px 0 0; }
+  .tabs button.on { border-bottom-color: var(--orange); color: var(--orange); }
+  pre.log { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; max-height: 340px; overflow: auto; font-size: 11px; white-space: pre-wrap; margin: 0; }
+  .seed { background: var(--bg); border: 1px dashed var(--orange); border-radius: 8px; padding: 12px; margin-top: 10px; }
+  #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; max-width: 90%; display: none; }
+  #toast.bad { border-color: var(--red); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+  td { padding: 4px 6px 4px 0; border-top: 1px solid var(--line); vertical-align: top; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <img src="icon.svg" alt="">
+  <h1><span class="x">XMR</span> <span class="l">LLARP</span> Snode</h1>
+  <span class="net" id="net">…</span>
+</header>
+<div class="rule"></div>
+<main>
+  <div class="grid">
+    <!-- Monero node -->
+    <div class="card">
+      <h2>Monero node</h2>
+      <div class="big" id="m-state">…</div>
+      <div class="sub mono" id="m-addr"></div>
+      <div class="err" id="m-err"></div>
+    </div>
+
+    <!-- router -->
+    <div class="card">
+      <h2>Router (llarpd relay)</h2>
+      <div class="big net-c" id="r-state">…</div>
+      <div class="mono" id="r-addr"></div>
+      <div class="kv">
+        <span class="k">Public address</span><span id="r-pub"></span>
+        <span class="k">Version</span><span class="sub" id="r-ver"></span>
+        <span class="k">Ledger list</span><span id="r-enf"></span>
+      </div>
+      <div class="err" id="r-err"></div>
+      <div class="sub" style="margin-top:8px">Forward <b>UDP <span id="r-port2">1091</span></b> on your home router to this Umbrel.</div>
+      <div class="row">
+        <button id="r-power" onclick="act('/api/router', {on: !S.router.on})">…</button>
+        <button onclick="act('/api/router/restart', {})">Restart</button>
+        <button onclick="editPublic()">Public IP / port…</button>
+      </div>
+    </div>
+
+    <!-- ledger node -->
+    <div class="card">
+      <h2>Ledger node</h2>
+      <div id="l-none" class="hidden">
+        <div>The snode ledger records registrations, stakes and payouts. Join an existing ledger, or start a new development one.</div>
+        <div class="row">
+          <button class="primary" onclick="toggle('l-join')">Join a ledger…</button>
+          <button onclick="toggle('l-create')">Start a new ledger…</button>
+        </div>
+        <div id="l-join" class="hidden">
+          <label>Genesis file (genesis.json from any of its snodes)</label><textarea id="l-genesis"></textarea>
+          <label>Peers (node-id@host:port, one per line)</label><textarea id="l-peers" style="min-height:40px"></textarea>
+          <div class="row"><button class="primary" onclick="joinLedger()">Join</button></div>
+        </div>
+        <div id="l-create" class="hidden">
+          <div class="sub">This snode becomes its first validator. Others join with its genesis file and peer address.</div>
+          <div class="row">
+            <span>Blocks per epoch <input id="l-epoch" type="number" value="100" style="width:80px"></span>
+            <span>Payees <input id="l-payees" type="number" value="3" style="width:60px"></span>
+            <span>Stake XMR <input id="l-stake" value="50" style="width:70px"></span>
+          </div>
+          <div class="row"><button class="primary" onclick="createLedger()">Start the ledger</button></div>
+        </div>
+      </div>
+      <div id="l-some" class="hidden">
+        <div class="big" id="l-state">…</div>
+        <div class="kv">
+          <span class="k">Chain</span><span id="l-chain"></span>
+          <span class="k">Validator</span><span id="l-val"></span>
+          <span class="k">Peer address</span><span class="mono" id="l-peer"></span>
+          <span class="k">Ledger RPC</span><span id="l-rpc"></span>
+        </div>
+        <div class="sub" style="margin-top:8px">Forward <b>TCP <span id="l-p2p">26666</span></b> to this Umbrel so other snodes can reach the ledger.</div>
+        <div class="row">
+          <a id="l-gen" download="genesis.json"><button>Download genesis</button></a>
+          <button onclick="act('/api/ledger/share', {on: !S.ledger.rpc_shared})" id="l-share">…</button>
+          <button onclick="act('/api/ledger/restart', {})">Restart</button>
+        </div>
+      </div>
+      <div class="err" id="l-err"></div>
+    </div>
+
+    <!-- my snode -->
+    <div class="card wide">
+      <h2>This snode on the ledger</h2>
+      <div id="s-none">
+        <div class="sub" id="s-why">…</div>
+        <div id="s-form" class="hidden">
+          <div class="sub" style="margin-top:8px">The operator registers and stakes this snode from their <b>XMR LLARP Wallet</b>.
+            Fill this in to sign a registration with the snode's key, then paste the line into the wallet under
+            <b>Service Nodes → Register</b>. The wallet adds the operator's reserve proof; no coins move.</div>
+          <label>Operator's primary address</label>
+          <input id="s-op" class="mono" style="width:100%">
+          <div class="row">
+            <span>Operator stake (XMR) <input id="s-amount" style="width:90px" placeholder="12.5+"></span>
+            <span>Operator fee % <input id="s-fee" style="width:60px" value="0"></span>
+          </div>
+          <label>Reserved spots (address=XMR, one per line, optional)</label>
+          <textarea id="s-res" style="min-height:40px"></textarea>
+          <div class="row"><button class="primary" onclick="prepare()">Make the registration line</button></div>
+        </div>
+        <div id="s-linebox" class="seed hidden">
+          <div class="sub">Registration line (valid for 13 days). Paste it into the operator's XMR LLARP Wallet:</div>
+          <div class="mono" id="s-line" style="margin-top:6px"></div>
+          <div class="row"><button onclick="copyLine()">Copy</button></div>
+        </div>
+      </div>
+      <div id="s-some" class="hidden">
+        <div class="row" style="margin-top:0"><span class="big" id="s-status"></span><span class="sub" id="s-meta"></span></div>
+        <div class="bar"><div id="s-bar" style="width:0"></div></div>
+        <div class="sub" id="s-total"></div>
+        <table id="s-contrib"></table>
+        <div class="row">
+          <button onclick="enforce()" id="s-enf">…</button>
+          <button class="danger" onclick="deregister()">Deregister</button>
+        </div>
+      </div>
+      <div class="err" id="s-err"></div>
+    </div>
+
+    <!-- payees -->
+    <div class="card">
+      <h2>This epoch's payees</h2>
+      <div class="sub" id="p-epoch"></div>
+      <table id="p-list"></table>
+    </div>
+
+    <!-- logs -->
+    <div class="card wide">
+      <h2>Logs</h2>
+      <div class="tabs" id="logtabs"></div>
+      <pre class="log" id="log"></pre>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+<script>
+let S = null;
+let logTab = "service";
+const $ = id => document.getElementById(id);
+const show = (id, on = true) => $(id).classList.toggle("hidden", !on);
+const hide = id => show(id, false);
+const toggle = id => $(id).classList.toggle("hidden");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+function xmr(atomic) {
+  if (atomic == null) return "—";
+  const a = BigInt(atomic), w = a / 1000000000000n, f = (a % 1000000000000n).toString().padStart(12, "0").replace(/0+$/, "");
+  return w.toLocaleString() + (f ? "." + f : "") + " XMR";
+}
+function toast(text, bad) {
+  const t = $("toast"); t.textContent = text; t.className = bad ? "bad" : ""; t.style.display = "block";
+  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = "none"), bad ? 9000 : 4000);
+}
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const data = await r.json().catch(() => ({error: "bad response (" + r.status + ")"}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+async function act(path, body, okText) {
+  document.querySelectorAll("button").forEach(b => (b.disabled = true));
+  try {
+    const res = await call(path, body);
+    if (okText) toast(okText);
+    await refresh();
+    return res;
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    document.querySelectorAll("button").forEach(b => (b.disabled = false));
+  }
+}
+
+function editPublic() {
+  const ip = prompt("Public IPv4 address (empty: detect it)", S.router.public_ip || "");
+  if (ip === null) return;
+  const port = prompt("UDP port", S.router.public_port);
+  if (port === null) return;
+  act("/api/router/public", {ip: ip.trim() || "auto", port: Number(port)}, "Saved; the router restarts");
+}
+function createLedger() {
+  act("/api/ledger/create", {epoch_blocks: Number($("l-epoch").value), payees: Number($("l-payees").value), stake: $("l-stake").value}, "Ledger created");
+}
+function joinLedger() {
+  act("/api/ledger/join", {genesis: $("l-genesis").value, peers: $("l-peers").value}, "Joined; the ledger node is catching up");
+}
+function reserves() {
+  return $("s-res").value.split("\n").map(l => l.trim()).filter(Boolean).map(l => {
+    const [address, amount] = l.split("="); return {address: (address || "").trim(), amount: (amount || "").trim()};
+  });
+}
+async function prepare() {
+  const operator = $("s-op").value.trim(), amount = $("s-amount").value.trim();
+  if (!operator) return toast("Enter the operator's address", true);
+  if (!amount) return toast("Enter the operator's stake", true);
+  const res = await act("/api/prepare", {operator, amount, fee: $("s-fee").value, reserves: reserves()});
+  if (res) toast("Now paste the line into the operator's XMR LLARP Wallet");
+}
+async function copyLine() {
+  try { await navigator.clipboard.writeText($("s-line").textContent); toast("Copied"); }
+  catch (e) { getSelection().selectAllChildren($("s-line")); toast("Selected: press Ctrl+C to copy"); }
+}
+async function deregister() {
+  if (!confirm("Deregister this snode with its own key? Every stake in it ends (the coins never left their wallets).")) return;
+  const res = await act("/api/deregister", {});
+  if (res) toast(res.output);
+}
+async function enforce() {
+  const on = !S.router.enforced;
+  const res = await act("/api/enforce", {on}, on ? "The router now uses only the ledger's snodes" : "The router no longer follows the ledger");
+}
+
+function render() {
+  const s = S;
+  $("net").textContent = s.network;
+
+  const m = s.monero;
+  $("m-state").innerHTML = m.info
+    ? `<span class="dot ${m.ok ? "ok" : "wait"}"></span>${m.info.synchronized ? "Synced" : "Syncing"} · block ${Number(m.info.height).toLocaleString()}`
+    : `<span class="dot bad"></span>Not reachable`;
+  $("m-addr").textContent = m.address;
+  $("m-err").textContent = (m.problems || []).join("; ");
+
+  const r = s.router;
+  $("r-state").innerHTML = `<span class="dot ${r.running ? "ok" : r.on ? "wait" : "bad"}"></span>` + (r.running ? "Running" + (r.uptime ? " · " + r.uptime : "") : r.on ? "Starting…" : "Off");
+  $("r-addr").textContent = r.address || "(address appears after the first start)";
+  $("r-pub").textContent = (r.public_ip || "?") + " : " + r.public_port + " UDP";
+  $("r-port2").textContent = r.public_port;
+  $("r-ver").textContent = r.version;
+  $("r-enf").textContent = r.enforced ? "followed (only the ledger's snodes)" : "not followed";
+  $("r-err").textContent = r.error || "";
+  $("r-power").textContent = r.on ? "Turn off" : "Turn on";
+
+  const l = s.ledger;
+  show("l-none", !l.local);
+  show("l-some", l.local);
+  if (l.node) {
+    $("l-state").innerHTML = `<span class="dot ${l.node.catching_up ? "wait" : "ok"}"></span>${l.node.catching_up ? "Catching up" : "In sync"} · block ${l.node.height.toLocaleString()}`;
+    $("l-chain").textContent = l.node.chain_id;
+    $("l-val").textContent = l.node.validator ? "yes, this snode validates" : "no (joins once its snode is active)";
+  } else {
+    $("l-state").innerHTML = `<span class="dot wait"></span>${l.running ? "Starting…" : "Not running"}`;
+  }
+  $("l-peer").textContent = l.node_id || "";
+  $("l-p2p").textContent = l.p2p_port;
+  $("l-rpc").textContent = l.rpc_shared ? `shared on the LAN, port ${l.rpc_port}` : "this Umbrel only";
+  $("l-share").textContent = l.rpc_shared ? "Stop sharing with LAN wallets" : "Share with LAN wallets";
+  $("l-gen").href = "api/genesis";
+  $("l-err").textContent = l.error || "";
+
+  // this snode's registration
+  const sn = l.snode;
+  show("s-some", !!sn);
+  show("s-none", !sn);
+  if (sn) {
+    $("s-status").innerHTML = `<span class="dot ${sn.status === "active" ? "ok" : "wait"}"></span>${sn.status === "active" ? "Active" : "Waiting for stake"}`;
+    $("s-meta").textContent = `fee ${sn.fee_bps / 100}% · ${sn.contributions.length} contributor(s)` + (sn.last_paid_epoch >= 0 ? ` · last payee in epoch ${sn.last_paid_epoch}` : "");
+    $("s-bar").style.width = Math.min(100, Number(BigInt(sn.total) * 100n / BigInt(sn.required))) + "%";
+    $("s-total").textContent = `${xmr(sn.total)} of ${xmr(sn.required)}` + (sn.open_spots ? ` · ${sn.open_spots} open spot(s), minimum ${xmr(sn.min_contribution)}` : "");
+    $("s-contrib").innerHTML = sn.contributions.map((c, i) => `<tr><td>${i === 0 ? "operator" : "contributor"}</td><td class="mono">${esc(c.address.slice(0, 16))}…</td><td class="money">${xmr(c.amount)}</td></tr>`).join("");
+    $("s-enf").textContent = r.enforced ? "Stop following the ledger's snode list" : "Route only through the ledger's snodes";
+  } else {
+    let why = "";
+    if (!r.address) why = "Waiting for the router's first start (it makes the snode key).";
+    else if (!l.local) why = "Set up the ledger node first.";
+    else if (!l.node) why = "Waiting for the ledger node…";
+    else why = "Not registered yet.";
+    $("s-why").textContent = why;
+    show("s-form", !!(l.node && r.address));
+    $("s-line").textContent = l.prepared || "";
+    show("s-linebox", !!(l.node && l.prepared));
+  }
+
+  const pay = l.payees;
+  $("p-epoch").textContent = pay ? `epoch ${pay.epoch}` : "";
+  $("p-list").innerHTML = pay ? pay.payees.map(p => `<tr><td class="mono">${esc(p.snode.slice(0, 16))}…${p.snode === r.pubkey ? " (this snode)" : ""}</td><td class="money">paid ${xmr(p.paid || 0)}</td></tr>`).join("") || "<tr><td class='sub'>none yet</td></tr>" : "";
+}
+
+async function refresh() {
+  try {
+    S = await call("/api/status");
+    render();
+  } catch (e) {
+    $("net").textContent = "starting…";
+  }
+}
+async function refreshLog() {
+  try {
+    const res = await call("/api/log");
+    const tabs = ["service", ...Object.keys(res.logs)];
+    $("logtabs").innerHTML = tabs.map(t => `<button class="${t === logTab ? "on" : ""}" onclick="logTab='${t}';refreshLog()">${t}</button>`).join("");
+    const pre = $("log"), atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+    pre.textContent = logTab === "service" ? res.service : res.logs[logTab] || "(empty)";
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  } catch (e) { /* starting */ }
+}
+refresh(); refreshLog();
+setInterval(refresh, 5000);
+setInterval(refreshLog, 8000);
+</script>
+</body>
+</html>

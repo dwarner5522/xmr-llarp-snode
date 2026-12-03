@@ -1,0 +1,161 @@
+diff --git a/llarp/config/config.cpp b/llarp/config/config.cpp
+index 39cd184d3..5ad9cf9d2 100644
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -247,6 +247,19 @@ namespace llarp
+     constexpr auto relative_to_datadir =
+         "An absolute path is used as-is, otherwise relative to 'data-dir'.";
+ 
++    conf.defineOption<std::string>(
++        "router",
++        "ledger-whitelist",
++        RelayOnly,
++        AssignmentAcceptor(m_ledgerWhitelistFile),
++        Comment{
++            "XMR-LLARP: the snode ledger's list of snodes, written by llarp-ledgerd",
++            "(serve -whitelist-out). One per line: 'active <pubkey>' or 'pending <pubkey>'.",
++            "When set, this relay only connects to and routes through listed relays:",
++            "active ones are used for paths, pending ones may connect but carry no paths.",
++            "Leave it unset until the ledger has active snodes.",
++        });
++
+     conf.defineOption<std::string>(
+         "router",
+         "contact-file",
+diff --git a/llarp/config/config.hpp b/llarp/config/config.hpp
+index 2fdca9287..064145ebc 100644
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -69,6 +69,11 @@ namespace llarp
+     std::string m_transportKeyFile;
+ 
+     bool m_isRelay = false;
++
++    /// XMR-LLARP: a file of the snodes the snode ledger lists (active and pending). When
++    /// set on a relay, only those relays are used (llarpd's service node whitelist).
++    std::string m_ledgerWhitelistFile;
++
+     /// deprecated
+     std::optional<net::ipaddr_t> PublicIP;
+     /// deprecated
+diff --git a/llarp/router/router.cpp b/llarp/router/router.cpp
+index 60cd509c4..856b1aab0 100644
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -18,6 +18,8 @@
+ #include <llarp/util/meta/memfn.hpp>
+ #include <llarp/ev/ev.hpp>
+ #include <llarp/util/service_manager.hpp>
++#include <oxenc/hex.h>
++#include <llarp/util/fs.hpp>
+ #include <llarp/tooling/peer_stats_event.hpp>
+ #include <llarp/tooling/router_event.hpp>
+ 
+@@ -247,7 +249,12 @@ namespace llarp
+     log::set_log_level(conf.logging.m_logLevel);
+ 
+     log::debug(logcat, "Configuring router");
+-    whitelistRouters = false;
++    // XMR-LLARP: the whitelist comes from the snode ledger (a file llarp-ledgerd keeps
++    // current) instead of oxend; it only applies to relays
++    m_ledgerWhitelistFile = conf.router.m_ledgerWhitelistFile;
++    whitelistRouters = conf.router.m_isRelay and not m_ledgerWhitelistFile.empty();
++    if (whitelistRouters)
++      log::info(logcat, "Using the snode ledger's whitelist from {}", m_ledgerWhitelistFile);
+ 
+     _nodedb = std::move(nodedb);
+ 
+@@ -988,6 +995,64 @@ namespace llarp
+         });
+   }
+ 
++  void
++  Router::ReloadLedgerWhitelist()
++  {
++    std::error_code ec;
++    const auto mtime = fs::last_write_time(m_ledgerWhitelistFile, ec);
++    if (ec)
++    {
++      log::warning(logcat, "Can't read the snode ledger whitelist {}: {}", m_ledgerWhitelistFile, ec.message());
++      return;  // keep the last list
++    }
++    if (m_ledgerWhitelistMtime and *m_ledgerWhitelistMtime == mtime)
++      return;
++
++    std::vector<RouterID> active, pending;
++    size_t bad = 0;
++    {
++      fs::ifstream in{m_ledgerWhitelistFile.string()};
++      std::string line;
++      while (std::getline(in, line))
++      {
++        if (line.empty() or line[0] == '#')
++          continue;
++        const auto space = line.find(' ');
++        if (space == std::string::npos)
++        {
++          bad++;
++          continue;
++        }
++        const auto kind = line.substr(0, space);
++        const auto id = line.substr(space + 1);
++        PubKey pk;
++        if (id.size() != 64 or not oxenc::is_hex(id) or not pk.FromString(id))
++        {
++          bad++;
++          continue;
++        }
++        if (kind == "active")
++          active.emplace_back(pk);
++        else if (kind == "pending")
++          pending.emplace_back(pk);
++        else
++          bad++;
++      }
++    }
++    if (bad)
++      log::warning(logcat, "Ignored {} malformed lines in {}", bad, m_ledgerWhitelistFile);
++    if (active.empty())
++    {
++      // an empty list would cut this relay off from everyone: keep the last good one
++      log::warning(logcat, "The snode ledger whitelist lists no active snodes; keeping the previous list");
++      return;
++    }
++    m_ledgerWhitelistMtime = mtime;
++    log::info(
++        logcat, "Snode ledger whitelist: {} active, {} pending snodes", active.size(), pending.size());
++    SetRouterWhitelist(active, pending, {});
++  }
++
+   void
+   Router::SetRouterWhitelist(
+       const std::vector<RouterID>& whitelist,
+@@ -1150,6 +1215,10 @@ namespace llarp
+     _startedAt = Now();
+     if (whitelistRouters)
+     {
++      // XMR-LLARP: load the ledger's list now and whenever it changes
++      ReloadLedgerWhitelist();
++      _loop->call_every(30s, weak_from_this(), [this] { ReloadLedgerWhitelist(); });
++
+       // do service node testing if we are in service node whitelist mode
+       _loop->call_every(consensus::REACHABILITY_TESTING_TIMER_INTERVAL, weak_from_this(), [this] {
+         // dont run tests if we are not running or we are stopping
+diff --git a/llarp/router/router.hpp b/llarp/router/router.hpp
+index 5056c009c..cf183c634 100644
+--- a/llarp/router/router.hpp
++++ b/llarp/router/router.hpp
+@@ -58,6 +58,13 @@ namespace llarp
+     /// should we obey the service node whitelist?
+     bool whitelistRouters = false;
+ 
++    /// XMR-LLARP: where the snode ledger's whitelist comes from, and its last load
++    fs::path m_ledgerWhitelistFile;
++    std::optional<fs::file_time_type> m_ledgerWhitelistMtime;
++
++    void
++    ReloadLedgerWhitelist();
++
+     path::BuildLimiter m_PathBuildLimiter;
+ 
+     std::shared_ptr<EventLoopWakeup> m_Pump;

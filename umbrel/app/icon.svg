@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- XMR LLARP Snode mark (same as the XMR LLARP Wallet): an "M" traced as a three-hop onion route.
+       Monero orange (the payer) at the start, LLARP green (the network) at the end. -->
+  <defs>
+    <linearGradient id="ember" x1="8" y1="56" x2="56" y2="8" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF6600"/>
+      <stop offset="0.5" stop-color="#F2A541"/>
+      <stop offset="1" stop-color="#6FB34C"/>
+    </linearGradient>
+    <linearGradient id="route" x1="14" y1="0" x2="50" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF6600"/>
+      <stop offset="0.55" stop-color="#F2A541"/>
+      <stop offset="1" stop-color="#86CF5F"/>
+    </linearGradient>
+  </defs>
+  <circle cx="32" cy="32" r="29" fill="#121314" stroke="url(#ember)" stroke-width="3.5"/>
+  <circle cx="32" cy="32" r="22.5" fill="none" stroke="#4C4C4C" stroke-width="1" stroke-dasharray="2 3" opacity="0.8"/>
+  <polyline points="16,46 16,20 32,36 48,20 48,46" fill="none" stroke="url(#route)"
+            stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="16" cy="46" r="3.6" fill="#FF6600"/>
+  <circle cx="16" cy="20" r="3.4" fill="#121314" stroke="#FF8A3D" stroke-width="2.2"/>
+  <circle cx="32" cy="36" r="3.4" fill="#121314" stroke="#F2A541" stroke-width="2.2"/>
+  <circle cx="48" cy="20" r="3.4" fill="#121314" stroke="#86CF5F" stroke-width="2.2"/>
+  <circle cx="48" cy="46" r="3.6" fill="#6FB34C"/>
+</svg>

@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""xmr-snodectl: command line control for an xmr-llarp-snode service node.
+
+Router (llarpd in relay mode), Monero wallet (monero-wallet-rpc connected to your own
+Monero node), and the snode ledger (registration and staking). Shares its settings and
+running services with the GUI.
+"""
+
+import argparse
+import getpass
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xmrsnode import __version__  # noqa: E402
+from xmrsnode.core import SnodeController  # noqa: E402
+from xmrsnode.ledger import LedgerError  # noqa: E402
+from xmrsnode.llarp_core import LlarpError  # noqa: E402
+from xmrsnode.settings import DEFAULT_SETTINGS  # noqa: E402
+from xmrsnode.wallet import WalletError, to_xmr  # noqa: E402
+
+TTY = sys.stdout.isatty()
+SECRET_SETTINGS = ("daemon_login",)
+
+
+def color(code, text):
+    return f"\033[{code}m{text}\033[0m" if TTY else text
+
+
+def red(text):
+    return color("31", text)
+
+
+def dim(text):
+    return color("2", text)
+
+
+def xmr(atomic):
+    return f"{to_xmr(atomic)} XMR"
+
+
+def ask_password(confirm=False):
+    pw = getpass.getpass("wallet password: ")
+    if confirm and getpass.getpass("again: ") != pw:
+        raise WalletError("the passwords don't match")
+    return pw
+
+
+def yes(prompt):
+    return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
+
+
+# ---------------------------------------------------------------- status
+
+
+def cmd_status(ctl, args):
+    st = ctl.status()
+    if args.json:
+        print(json.dumps(st, indent=2, default=str))
+        return
+    print(f"xmr-llarp-snode {__version__}  network {color('1', st['network'])}")
+
+    r = st["router"]
+    print(f"\nrouter   {'running' if r['running'] else 'stopped'}  {r.get('snode_address') or dim('no key yet')}")
+
+    d = st["daemon"]
+    print(f"node     {color('32', 'ok') if d['ok'] else red('problem')}  {d['address']}  "
+          f"{'trusted' if d['trusted'] else 'untrusted'}", end="")
+    if d["info"]:
+        i = d["info"]
+        ver = i["version"] if i["version"] not in ("hidden", "unknown") else f"version {i['version']}"
+        print(f"  monerod {ver}  {i['nettype']} block {i['height']}", end="")
+    print()
+    for p in d["problems"]:
+        print(f"         {red(p)}")
+
+    w = st["wallet"]
+    print(f"wallet   {'running' if w['running'] else 'stopped'}", end="")
+    if w["open"]:
+        b = w["balance"]
+        print(f"  {w['name']}  synced to {w['height']}  balance {xmr(b['balance'])} "
+              f"({xmr(b['unlocked'])} unlocked)", end="")
+        print(f"\n         payout address {w['address']}", end="")
+    elif w["running"]:
+        print(f"  {'no wallet open' if w['exists'] else 'no wallet yet: create or restore one'}", end="")
+    print()
+    if w["problem"]:
+        print(f"         {red(w['problem'])}")
+
+    g = st["ledger"]
+    print(f"ledger   ", end="")
+    if g["node"]:
+        n = g["node"]
+        where = "this machine" if g["local"] else g["rpc"]
+        print(f"{n['chain_id']} height {n['height']} ({where}){'  catching up' if n['catching_up'] else ''}", end="")
+    else:
+        print("not set up" if not g["local"] and not g["problem"] else ("stopped" if g["local"] else "unreachable"), end="")
+    print()
+    if g["problem"]:
+        print(f"         {red(g['problem'])}")
+    if g["node"]:
+        sn = g["snode"]
+        if sn:
+            print(f"         this snode: {sn['status']}  {xmr(sn['total'])} of {xmr(sn['required'])} staked, "
+                  f"{len(sn['contributions'])} contributor(s)")
+        elif st["router"].get("snode_address"):
+            print("         this snode: not registered")
+        print(f"         router follows the ledger: {'yes' if g.get('enforced') else 'no (xmr-snodectl ledger enforce on)'}")
+        for m in g["my_stakes"]:
+            role = "operator" if m["operator"] else "contributor"
+            print(f"         stake: {xmr(m['amount'])} in {m['snode'][:12]}… as {role} ({m['status']})")
+
+
+# ---------------------------------------------------------------- config
+
+
+def cmd_config(ctl, args):
+    s = ctl.settings
+    if args.key is None:
+        for key in DEFAULT_SETTINGS:
+            value = s[key]
+            if key in SECRET_SETTINGS and value:
+                value = "********"
+            print(f"{key:16} {value}")
+        return
+    if args.value is None:
+        print(s[args.key])
+        return
+    value = None if args.value in ("default", "none") else args.value
+    try:
+        s.set(args.key, value)
+    except (KeyError, ValueError) as e:
+        raise WalletError(str(e).strip("'")) from None
+    print(f"{args.key} = {s[args.key]}")
+    if ctl.wallet.pid():
+        print(dim("restart the wallet service to use it: xmr-snodectl wallet restart"))
+
+
+# ---------------------------------------------------------------- node
+
+
+def cmd_node(ctl, _args):
+    d = ctl.daemon_status()
+    print(f"{'address':16} {d['address']} ({'trusted' if d['trusted'] else 'untrusted'})")
+    for key, value in (d["info"] or {}).items():
+        print(f"{key:16} {value}")
+    for p in d["problems"]:
+        print(red(p))
+    if not d["ok"]:
+        sys.exit(1)
+    print(color("32", "the Monero node looks good"))
+
+
+# ---------------------------------------------------------------- wallet
+
+
+def show_tx(tx):
+    sign = "-" if tx["type"] in ("out", "pending", "failed") else "+"
+    when = f"block {tx['height']}" if tx.get("height") else tx["type"]
+    conf = tx.get("confirmations")
+    print(f"{sign}{to_xmr(tx['amount']):>18}  {when:>14}  {str(conf if conf is not None else '-'):>6} conf  {tx['txid']}")
+
+
+def cmd_wallet(ctl, args):
+    w = ctl.wallet
+    a = args.action
+    remember = True if args.remember else None
+    if a == "start":
+        print(f"monero-wallet-rpc started (pid {ctl.start_wallet()})")
+        print(f"wallet {w.name()} {'opened' if w.is_open() else 'not open'}")
+    elif a == "stop":
+        w.stop()
+        print("monero-wallet-rpc stopped (wallet saved)")
+    elif a == "restart":
+        w.stop()
+        print(f"monero-wallet-rpc restarted (pid {ctl.start_wallet()})")
+    elif a == "status":
+        print(json.dumps(w.status(), indent=2))
+    elif a == "create":
+        w.create(ask_password(confirm=True), remember)
+        print(f"created wallet {w.name()} on {ctl.settings['network']}")
+        print(f"payout address {w.address()}")
+        print(color("33", "Write down the seed now: xmr-snodectl wallet seed"))
+    elif a == "restore":
+        seed = getpass.getpass("seed words (hidden): ")
+        res = w.restore(seed, ask_password(confirm=True), args.height, remember)
+        print(f"restored wallet {w.name()}: {res.get('address')}")
+        print(dim("scanning from the restore height; check progress with: xmr-snodectl wallet status"))
+    elif a == "open":
+        w.open(ask_password(), remember)
+        print(f"opened wallet {w.name()}")
+    elif a == "close":
+        w.close()
+        print(f"closed wallet {w.name()}")
+    elif a == "forget-password":
+        w.password_file().unlink(missing_ok=True)
+        print("the saved wallet password is deleted; the wallet now needs it at every start")
+    elif a == "address":
+        print(w.address())
+    elif a == "newaddr":
+        res = w.new_address(args.label or "")
+        print(res["address"])
+        print(dim(f"subaddress {res['address_index']}"))
+    elif a == "balance":
+        b = w.balance()
+        print(f"balance   {xmr(b['balance'])}")
+        print(f"unlocked  {xmr(b['unlocked'])}")
+        if b["blocks_to_unlock"]:
+            print(dim(f"the rest unlocks in {b['blocks_to_unlock']} blocks"))
+    elif a == "sync":
+        res = w.sync()
+        print(f"scanned; {res.get('blocks_fetched', 0)} new blocks, "
+              f"{'new funds' if res.get('received_money') else 'nothing new'}")
+    elif a == "history":
+        txs = w.transfers(args.limit)
+        if not txs:
+            print(dim("no transactions yet"))
+        for tx in txs:
+            show_tx(tx)
+    elif a == "seed":
+        print(color("33", "Anyone with these words can spend this wallet. Don't share them."))
+        if not yes("Show the seed?"):
+            return
+        print(w.seed())
+    elif a == "send":
+        if not (args.to and args.amount):
+            raise WalletError("send needs --to <address> and --amount <XMR>")
+        prepared = w.prepare_send(args.to, args.amount)
+        print(f"send     {xmr(prepared['amount'])}")
+        print(f"to       {prepared['address']}")
+        print(f"fee      {xmr(prepared['fee'])}")
+        print(f"network  {ctl.settings['network']}")
+        if not (args.yes or yes("Broadcast it?")):
+            print("not sent")
+            return
+        print(f"sent: {w.relay(prepared)}")
+
+
+# ---------------------------------------------------------------- ledger
+
+
+def show_snode(sn):
+    print(f"snode      {sn['pubkey']}")
+    print(f"status     {sn['status']}   {xmr(sn['total'])} of {xmr(sn['required'])} staked")
+    print(f"operator   {sn['operator']}   fee {sn['fee_bps'] / 100:g}%")
+    for c in sn["contributions"]:
+        print(f"  {xmr(c['amount']):>24}  {c['address']}")
+    for r in sn["reserved"]:
+        if not any(c["address"] == r["address"] for c in sn["contributions"]):
+            print(f"  {xmr(r['amount']):>24}  {r['address']}  (reserved, not yet staked)")
+    if sn["open_spots"]:
+        print(f"open       {sn['open_spots']} spot(s), at least {xmr(sn['min_contribution'])} each")
+    if sn["status"] == "active":
+        print(f"payouts    last paid in epoch {sn['last_paid_epoch']}" if sn["last_paid_epoch"] >= 0 else "payouts    waiting for its first turn")
+
+
+def cmd_ledger(ctl, args):
+    g = ctl.ledger
+    a = args.action
+    if a == "init-devnet":
+        key = ctl.router_key() if ctl.router_key().exists() else None
+        home, params = g.init_devnet(args.epoch_blocks, args.payees, args.stake, args.operator_pct, args.max_contributors,
+                                     args.confirmations, keyfile=key, min_validators=args.min_validators)
+        print(f"created a ledger at {home}, with {'this snode' if key else 'a new key'} as its genesis validator")
+        print(dim(f"other snodes join with: xmr-snodectl ledger join --genesis {g.genesis_file()} --peer {g.node_id()}"))
+        print(f"stake {xmr(params['stake_required'])}, operator at least {params['operator_min_bps'] / 100:g}%, "
+              f"at most {params['max_contributors']} contributors, {params['monero_network']} addresses")
+    elif a == "join":
+        if not args.genesis or not args.peer:
+            raise LedgerError("join needs --genesis <file> and at least one --peer <id@host:port>")
+        home, chain = g.join(args.genesis, args.peer, ctl.router_key() if ctl.router_key().exists() else None)
+        print(f"joined ledger {chain} at {home}; start it with: xmr-snodectl ledger start")
+        print(dim("once this snode is active and the node is in sync, it joins the validators by itself"))
+    elif a == "enforce":
+        if args.state not in ("on", "off"):
+            raise LedgerError("enforce needs on or off")
+        version = ctl.set_ledger_enforcement(args.state == "on")
+        if version:
+            print(f"the router now uses only snodes the ledger lists ({version})")
+        else:
+            print("the router no longer follows the ledger's list")
+        print(dim("restart the router (and the ledger, so it keeps the list current) to apply"))
+    elif a == "node-id":
+        print(g.node_id())
+    elif a == "validators":
+        res = g.query("/validators")
+        print(f"epoch {res['epoch']}, {res['blocks_this_epoch']} blocks so far")
+        for v in res["validators"]:
+            kind = "genesis" if v["genesis"] and not v["snode"] else "snode"
+            print(f"  power {v['power']:>4}  {kind:7}  signed {v['signed_this_epoch']:>4}  {v['pubkey']}")
+    elif a == "start":
+        g.start(ctl.router_key())
+        print("ledger started (proof checker, llarp-ledgerd, cometbft)")
+    elif a == "stop":
+        g.stop()
+        print("ledger stopped")
+    elif a == "status":
+        print(json.dumps(g.status(ctl.snode_pubkey(), ctl.wallet.status().get("address")), indent=2))
+    elif a == "snodes":
+        snodes = g.query("/snodes")
+        if not snodes:
+            print(dim("no snodes registered"))
+        for sn in snodes:
+            print(f"{sn['status']:8} {xmr(sn['total']):>24} / {xmr(sn['required'])}  {len(sn['contributions']):>2} contrib  {sn['pubkey']}")
+    elif a == "show":
+        pk = args.snode or ctl.snode_pubkey()
+        if not pk:
+            raise LedgerError("which snode? (--snode, or start the router once so it has a key)")
+        from xmrsnode.ledger import snode_pubkey
+        show_snode(g.query(f"/snode/{snode_pubkey(pk)}"))
+    elif a == "payees":
+        res = g.query("/payees")
+        print(f"epoch {res['epoch']}")
+        for p in res["payees"]:
+            print(f"  {p['snode']}   paid so far: {xmr(p.get('paid', 0))}")
+            for sh in p["split"]:
+                print(f"    {sh['ppm'] / 10000:8.4f}%  {sh['address']}")
+    elif a == "prepare":
+        if not ctl.router_key().exists():
+            raise LedgerError("the snode has no key yet: start the router once (llarpd creates it)")
+        operator = args.operator or ctl.wallet.address()
+        line = g.prepare(ctl.router_key(), operator, args.amount or "", args.fee, args.reserve or [], args.expiry_days)
+        print(line)
+        print(dim(f"saved; the operator's wallet registers it with: xmr-snodectl ledger register"))
+        print(dim(f"(or paste the line above into any wallet that speaks llarp-register)"))
+    elif a == "register":
+        print(g.register(args.prepared, args.account))
+    elif a == "contribute":
+        if not (args.snode and args.amount):
+            raise LedgerError("contribute needs --snode and --amount")
+        print(g.contribute(args.snode, args.amount, args.account))
+    elif a == "withdraw":
+        if not args.snode:
+            raise LedgerError("withdraw needs --snode")
+        print(g.withdraw(args.snode))
+    elif a == "deregister":
+        if args.snode and args.snode != ctl.snode_pubkey():
+            print(g.deregister(snode=args.snode))  # another snode: the operator's wallet signs
+        else:
+            if not ctl.router_key().exists():
+                raise LedgerError("this snode has no key; pass --snode to deregister one you operate")
+            if not yes("Deregister this snode? Its stakes are released and it leaves the payout queue."):
+                return
+            print(g.deregister(keyfile=ctl.router_key()))
+    elif a == "pay":
+        if not args.amount:
+            raise LedgerError("pay needs --amount (XMR per payee snode)")
+        plan = g.pay(args.amount, args.snode, args.account, dry_run=True)
+        for p in plan:
+            print(f"{p['snode'][:16]}…  epoch {p['epoch']}: {args.amount} XMR to {p['outputs']} contributor(s), fee {xmr(p['fee'])}")
+        if not (args.yes or yes(f"send {len(plan)} transaction(s)?")):
+            print("not sent")
+            return
+        for p in g.pay(args.amount, args.snode, args.account):
+            print(f"sent {p['txid']} to {p['snode'][:16]}… for epoch {p['epoch']}")
+        print(dim("after 10 confirmations, prove it: xmr-snodectl ledger prove"))
+    elif a == "prove":
+        if args.txid:
+            if not (args.snode and args.epoch):
+                raise LedgerError("prove --txid needs --snode and --epoch")
+            print(g.prove(args.snode, args.epoch, args.txid))
+            return
+        results = g.prove_pending()
+        if not results:
+            print("no payments waiting to be proven")
+        for p, outcome in results:
+            print(f"{p['txid'][:16]}… ({p['snode'][:12]}…, epoch {p['epoch']}): {outcome}")
+    elif a == "rewards":
+        addr = args.address or ctl.wallet.address()
+        r = g.rewards(addr)
+        print(f"{addr[:12]}…{addr[-6:]} has received {xmr(r['total'])} in snode rewards")
+        for p in r["recent"][: args.limit]:
+            print(f"  epoch {p['epoch']:>5}  {xmr(p['amount']):>22}  from paying {p['snode'][:12]}…  tx {p['txid'][:16]}…")
+    elif a == "stake-spent":
+        if not (args.key_image and args.txid):
+            raise LedgerError("stake-spent needs --key-image and --txid")
+        print(g.stake_spent(args.key_image, args.txid))
+
+
+# ---------------------------------------------------------------- router
+
+
+def cmd_router(ctl, args):
+    r = ctl.router
+    if args.action == "start":
+        r.start()
+        print("llarpd started")
+    elif args.action == "stop":
+        r.stop()
+        print("llarpd stopped")
+    elif args.action == "status":
+        st = r.status()
+        st["snode_address"] = ctl.snode_address()
+        print(json.dumps(st, indent=2, default=str))
+    elif args.action == "generate-config":
+        cfg, output = r.generate_config()
+        if output.strip():
+            print(output.rstrip())
+        print(f"generated {cfg}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="xmr-snodectl", description=__doc__.splitlines()[0])
+    ap.add_argument("--version", action="version", version=__version__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("status", help="router, Monero node and wallet at a glance")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("config", help="show or change settings")
+    s.add_argument("key", nargs="?")
+    s.add_argument("value", nargs="?")
+    s.set_defaults(func=cmd_config)
+
+    s = sub.add_parser("node", help="check the Monero node (monerod)")
+    s.set_defaults(func=cmd_node)
+
+    s = sub.add_parser("wallet", help="the Monero wallet")
+    s.add_argument("action", choices=[
+        "start", "stop", "restart", "status", "create", "restore", "open", "close", "forget-password",
+        "address", "newaddr", "balance", "sync", "history", "seed", "send",
+    ])
+    s.add_argument("--remember", action="store_true",
+                   help="create/restore/open: save the password (0600 file) so the wallet opens at every start")
+    s.add_argument("--height", type=int, default=0, help="restore: block height to scan from")
+    s.add_argument("--label", help="newaddr: a label for the subaddress")
+    s.add_argument("--limit", type=int, default=20, help="history: how many")
+    s.add_argument("--to", help="send: destination address")
+    s.add_argument("--amount", help="send: amount in XMR")
+    s.add_argument("--yes", action="store_true", help="send: don't ask before broadcasting")
+    s.set_defaults(func=cmd_wallet)
+
+    s = sub.add_parser("ledger", help="the snode ledger: registration, staking, payees")
+    s.add_argument("action", choices=[
+        "init-devnet", "join", "node-id", "validators", "enforce", "start", "stop", "status", "snodes", "show", "payees",
+        "prepare", "register", "contribute", "withdraw", "deregister", "stake-spent",
+        "pay", "prove", "rewards",
+    ])
+    s.add_argument("--epoch-blocks", type=int, default=20, help="init-devnet: blocks per epoch")
+    s.add_argument("--payees", type=int, default=3, help="init-devnet: payees per epoch")
+    s.add_argument("--stake", default="50", help="init-devnet: XMR per snode (default 50)")
+    s.add_argument("--operator-pct", default="25", help="init-devnet: operator's minimum share, %% (default 25)")
+    s.add_argument("--max-contributors", type=int, default=10, help="init-devnet: including the operator (default 10)")
+    s.add_argument("--confirmations", type=int, default=10, help="init-devnet: for stakes and spends (default 10)")
+    s.add_argument("--min-validators", type=int, default=4,
+                   help="init-devnet: snodes needed before they replace the genesis validator (default 4)")
+    s.add_argument("state", nargs="?", help="enforce: on or off")
+    s.add_argument("--genesis", help="join: the ledger's genesis.json")
+    s.add_argument("--peer", action="append", metavar="ID@HOST:PORT", help="join: a ledger node to connect to (repeatable)")
+    s.add_argument("--operator", help="prepare: operator's primary address (default: this wallet's)")
+    s.add_argument("--amount", help="prepare: operator stake; contribute: stake; pay: per payee snode; in XMR")
+    s.add_argument("--fee", default="0", help="prepare: operator fee, %% of each payout")
+    s.add_argument("--reserve", action="append", metavar="ADDRESS=XMR", help="prepare: hold a spot (repeatable)")
+    s.add_argument("--expiry-days", default="13", help="prepare: how long it stays valid (max 14)")
+    s.add_argument("--prepared", help="register: the llarp-register:... line (default: the last one prepared here)")
+    s.add_argument("--account", type=int, default=0, help="register/contribute: wallet account to stake from")
+    s.add_argument("--snode", help="snode pubkey or .snode address (default: this snode)")
+    s.add_argument("--key-image", help="stake-spent: the staked output's key image")
+    s.add_argument("--txid", help="stake-spent: the transaction that spent it; prove: the payment")
+    s.add_argument("--epoch", type=int, help="prove: the epoch the payment was for")
+    s.add_argument("--yes", action="store_true", help="pay: don't ask before sending")
+    s.add_argument("--address", help="rewards: whose (default: this wallet's)")
+    s.add_argument("--limit", type=int, default=20, help="rewards: how many recent payments")
+    s.set_defaults(func=cmd_ledger)
+
+    s = sub.add_parser("router", help="llarpd in relay (snode) mode")
+    s.add_argument("action", choices=["start", "stop", "status", "generate-config"])
+    s.set_defaults(func=cmd_router)
+
+    args = ap.parse_args()
+    try:
+        args.func(SnodeController(), args)
+    except (LlarpError, WalletError, LedgerError) as e:
+        print(f"xmr-snodectl: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

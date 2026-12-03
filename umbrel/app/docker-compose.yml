@@ -1,0 +1,39 @@
+# Works on umbrelOS 1.x and on Umbrel 0.5.4 (compose 3.7, the app proxy, no hooks), like
+# dwarner-llarp. Before publishing: build the image and pin it by digest.
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: dwarner-xmr-llarp-snode_web_1
+      APP_PORT: 7092
+
+  # The control page: passes the app proxy's requests on to the node service's unix
+  # socket, so the page is only reachable through the Umbrel login
+  web:
+    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0
+    init: true
+    restart: on-failure
+    stop_grace_period: 5s
+    command: ["/app/umbrel/umbrel_bridge.py"]
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+
+  # The snode: llarpd (relay, UDP 1091) and the ledger node (cometbft P2P on TCP 26666, RPC
+  # on 26667 for desktop wallets; a monero-wallet-rpc with an empty wallet checks proofs).
+  # No snode wallet: the operator registers and stakes from the XMR LLARP Wallet. Host network: the relay
+  # and the ledger must be reachable from the internet. It talks to the Monero app's node.
+  node:
+    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0
+    network_mode: host
+    init: true
+    restart: on-failure
+    stop_grace_period: 60s
+    environment:
+      MONERO_HOST: ${APP_MONERO_NODE_IP}
+      MONERO_RPC_PORT: ${APP_MONERO_RPC_PORT}
+      MONERO_RPC_USER: ${APP_MONERO_RPC_USER}
+      MONERO_RPC_PASS: ${APP_MONERO_RPC_PASS}
+      MONERO_NETWORK: ${APP_MONERO_NETWORK}
+    volumes:
+      - ${APP_DATA_DIR}/data:/data

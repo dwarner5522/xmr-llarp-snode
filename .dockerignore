@@ -1,0 +1,8 @@
+# build context for umbrel/Dockerfile: only what the image needs
+**/__pycache__
+.git
+llarpd/work
+llarpd/bin
+ledgerd/bin
+tests
+*.log

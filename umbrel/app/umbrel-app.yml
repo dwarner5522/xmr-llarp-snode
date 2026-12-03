@@ -1,0 +1,49 @@
+# Not published yet. Copy this folder into umbrel-app-store/dwarner-xmr-llarp-snode/ when
+# the image is built (that repo stays untouched until then).
+manifestVersion: 1
+id: dwarner-xmr-llarp-snode
+storage:
+  dataRoot: data
+category: networking
+name: XMR LLARP Snode
+version: "0.1.0"
+tagline: Run an LLARP service node backed by Monero stakes
+description: >-
+  Runs an XMR LLARP service node: a relay on the LLARP onion network, plus a node of the snode
+  ledger, which records registrations, stakes and payouts.
+
+
+  There's no wallet in this app. The snode is registered, staked and paid like any other, from
+  the operator's XMR LLARP Wallet: this app makes the snode's signed registration line, and the
+  operator pastes it into the wallet. Stakes are Monero reserve proofs, so staked coins never
+  leave their owners' wallets. A snode needs 50 XMR in total, with at least 25 % from its operator
+  and up to 10 contributors. Each epoch the ledger names payee snodes, and payers pay their
+  contributors directly.
+
+
+  Uses your Umbrel's Monero Node app. Forward UDP 1091 (the relay) and TCP 26666 (the ledger) on
+  your home router to your Umbrel. Desktop XMR LLARP Wallets on your network can use this
+  snode's ledger at port 26667.
+
+
+  Development release: the ledger is a test network, and the software hasn't been reviewed for
+  real funds.
+
+
+  Works on umbrelOS 1.0 and later and on Umbrel 0.5.4. It can run next to the LLARP app.
+releaseNotes: >-
+  First release.
+developer: dwarner5522
+website: https://github.com/dwarner5522/xmr-llarp-snode
+dependencies:
+  - monero
+repo: https://github.com/dwarner5522/xmr-llarp-snode
+support: https://github.com/dwarner5522/xmr-llarp-snode/issues
+port: 2122
+gallery: []
+path: ""
+icon: https://raw.githubusercontent.com/dwarner5522/umbrel-app-store/HEAD/dwarner-xmr-llarp-snode/icon.svg
+defaultUsername: ""
+defaultPassword: ""
+submitter: dwarner5522
+submission: https://github.com/dwarner5522/umbrel-app-store
