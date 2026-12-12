@@ -1,5 +1,4 @@
-# Not published yet. Copy this folder into umbrel-app-store/dwarner-xmr-llarp-snode/ when
-# the image is built (that repo stays untouched until then).
+# Published as umbrel-app-store/dwarner-xmr-llarp-snode/ (copy this folder there on each release).
 manifestVersion: 1
 id: dwarner-xmr-llarp-snode
 storage:

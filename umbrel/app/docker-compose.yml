@@ -1,5 +1,5 @@
 # Works on umbrelOS 1.x and on Umbrel 0.5.4 (compose 3.7, the app proxy, no hooks), like
-# dwarner-llarp. Before publishing: build the image and pin it by digest.
+# dwarner-llarp. The image is pinned by digest (built by .github/workflows/umbrel-image.yml).
 version: "3.7"
 
 services:
@@ -11,7 +11,7 @@ services:
   # The control page: passes the app proxy's requests on to the node service's unix
   # socket, so the page is only reachable through the Umbrel login
   web:
-    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0
+    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0@sha256:5376481d3617f00a50fc12e5fae93388eb979ee13bd72f78250418ca36c762ff
     init: true
     restart: on-failure
     stop_grace_period: 5s
@@ -24,7 +24,7 @@ services:
   # No snode wallet: the operator registers and stakes from the XMR LLARP Wallet. Host network: the relay
   # and the ledger must be reachable from the internet. It talks to the Monero app's node.
   node:
-    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0
+    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0@sha256:5376481d3617f00a50fc12e5fae93388eb979ee13bd72f78250418ca36c762ff
     network_mode: host
     init: true
     restart: on-failure
