@@ -11,7 +11,7 @@ services:
   # The control page: passes the app proxy's requests on to the node service's unix
   # socket, so the page is only reachable through the Umbrel login
   web:
-    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.2.0@sha256:9be3262943e4e2c837380d7b18cb26ff10340a98019ad71e882571ff5583a64f
+    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.2.1@sha256:10284cca4670014ad814581f1c8f126e0fcec9e4ee14c81db5457d0af942acf0
     init: true
     restart: on-failure
     stop_grace_period: 5s
@@ -26,7 +26,7 @@ services:
   # The optional mining gateway runs P2Pool on that node (full RPC and its ZMQ feed) and
   # gives the relay a tun interface (NET_ADMIN, /dev/net/tun) where clients reach it.
   node:
-    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.2.0@sha256:9be3262943e4e2c837380d7b18cb26ff10340a98019ad71e882571ff5583a64f
+    image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.2.1@sha256:10284cca4670014ad814581f1c8f126e0fcec9e4ee14c81db5457d0af942acf0
     network_mode: host
     init: true
     restart: on-failure
