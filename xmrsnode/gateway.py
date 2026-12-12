@@ -135,6 +135,24 @@ class Gateway:
             return "publishing the lease key failed: " + out.stderr.strip().removeprefix("llarp-ledgerd: ")
         return None
 
+    def withdraw_lease_key(self):
+        """Take the lease key off the ledger, so clients stop choosing this snode as their
+        gateway while it isn't running one. Returns a problem, or None."""
+        if not self.identity_key or not Path(self.identity_key).is_file():
+            return None
+        try:
+            sn = CometRpc(self.s["ledger_rpc"], timeout=10).query("/snode/" + snode_pubkey_of(self.identity_key))
+        except LedgerError as e:
+            return f"can't read the ledger: {e}"
+        if not sn or not sn.get("lease_key"):
+            return None
+        out = subprocess.run([self.s["ledgerd"], "lease-config", "-key", str(self.identity_key),
+                              "-lease-key", "none", "-rpc", self.s["ledger_rpc"]],
+                             capture_output=True, text=True, timeout=120)
+        if out.returncode:
+            return "withdrawing the lease key failed: " + out.stderr.strip().removeprefix("llarp-ledgerd: ")
+        return None
+
     def _pid(self, key, marker):
         pid = read_json(self.state_file, {}).get(key)
         if not pid:

@@ -5,6 +5,9 @@ One process supervises everything, through the same SnodeController as xmr-snode
   - llarpd in relay mode (the M6 build, which can follow the ledger's snode list)
   - the ledger node: cometbft, llarp-ledgerd, and a monero-wallet-rpc used only to check
     reserve and payment proofs (an empty throwaway wallet; it holds no funds)
+  - optionally the mining gateway (G1-G3), so clients can pay for access by mining: the
+    patched P2Pool on the Monero app's node (full RPC and its ZMQ feed), the stratum proxy
+    on the relay's tun address, and the lease service; the relay then checks access leases
 
 There's no snode wallet here: the snode is registered, staked and paid like any other,
 from the operator's XMR LLARP Wallet. This app makes the snode's signed registration line
@@ -19,10 +22,12 @@ Works the same on umbrelOS 0.5.4 and 1.x: everything it needs comes from the Mon
 exported variables (MONERO_*) and the app's data dir.
 """
 
+import ipaddress
 import json
 import os
 import signal
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +44,8 @@ sys.path.insert(0, str(APP_DIR.parent))
 
 from xmrsnode import llarp_core  # noqa: E402
 from xmrsnode.core import SnodeController  # noqa: E402
+from xmrsnode.gateway import GatewayError  # noqa: E402
+from xmrsnode.leases import LeaseError  # noqa: E402
 from xmrsnode.ledger import PREPARED_FILE, LedgerError  # noqa: E402
 from xmrsnode.settings import NETWORKS  # noqa: E402
 from xmrsnode.wallet import WalletError  # noqa: E402 - the ledger's proof checker
@@ -53,15 +60,23 @@ OUR_CONF_D = "45-umbrel.ini"
 DEFAULT_LLARP_PORT = int(ENV("LLARP_PORT", "1091"))
 LLARP_DNS_BIND = ENV("LLARP_DNS_BIND", "127.0.0.1:15353")
 LLARP_API_BIND = ENV("LLARP_API_BIND", "tcp://127.0.0.1:1191")
+# the mining gateway: the relay's tun (clients reach the stratum proxy at its address) and
+# P2Pool's sidechain port, clear of P2Pool apps on the same host (37888/37889)
+GATEWAY_IFNAME = ENV("GATEWAY_IFNAME", "xmrsnode0")
+GATEWAY_IFADDR = ENV("GATEWAY_IFADDR", "10.68.0.1/16")
+GATEWAY_PORT = 3340  # the client's gateway_port
+GATEWAY_P2P = ENV("GATEWAY_P2P", "0.0.0.0:37894")
+LEASE_GOSSIP_PORT = int(ENV("LEASE_GOSSIP_PORT", "3346"))
 TICK = 3
 
-Error = (llarp_core.LlarpError, WalletError, LedgerError, ValueError)
+Error = (llarp_core.LlarpError, WalletError, LedgerError, GatewayError, LeaseError, ValueError)
 
 lock = threading.RLock()
 ctl = None
 state = {
     "router_on": True,
     "share_ledger_rpc": True,  # desktop wallets on the LAN may use this ledger node
+    "gateway_on": False,  # the mining gateway; P2Pool needs about 2.5 GB of memory
 }
 logbuf = deque(maxlen=400)
 backoff = {}  # component -> {"next": t, "failures": n, "error": text}
@@ -110,9 +125,16 @@ def setup():
         daemon_proxy="",
         ledger_p2p_listen="0.0.0.0",
         ledger_rpc_listen="0.0.0.0" if state["share_ledger_rpc"] else "127.0.0.1",
+        # the gateway: P2Pool on the Monero app's node (the daemon settings above)
+        gateway_monerod="",
+        gateway_zmq_port=int(ENV("MONERO_ZMQ_PORT") or 18083),
+        gateway_listen=f"{GATEWAY_IFADDR.split('/')[0]}:{GATEWAY_PORT}",
+        gateway_p2p=GATEWAY_P2P,
+        gateway_light_mode=ENV("GATEWAY_LIGHT_MODE", "") in ("1", "true", "yes"),
+        leases_gossip_listen=f"0.0.0.0:{LEASE_GOSSIP_PORT}",
     )
     for key, var in (("wallet_rpc", "MONERO_WALLET_RPC"), ("cometbft", "COMETBFT"), ("ledgerd", "LEDGERD"),
-                     ("llarpd_patched", "LLARPD")):
+                     ("llarpd_patched", "LLARPD"), ("p2pool", "P2POOL")):
         if ENV(var):
             s.values[key] = ENV(var)
     s.save()
@@ -146,14 +168,46 @@ def setup():
 
 
 def write_router_conf():
+    """Our conf.d file. Returns True when it changed (the router must restart to see it)."""
     path = ctl.router.data_dir() / "conf.d" / OUR_CONF_D
     path.parent.mkdir(parents=True, exist_ok=True)
     text = (
         "# written by XMR LLARP Snode for Umbrel: stay clear of dwarner-llarp on the same host\n"
         f"[dns]\nbind={LLARP_DNS_BIND}\n[api]\nbind={LLARP_API_BIND}\n"
     )
+    if state["gateway_on"]:
+        # clients reach the gateway's stratum proxy at this snode's own address, which
+        # llarpd delivers on its tun
+        text += f"[network]\ntype=tun\nifname={GATEWAY_IFNAME}\nifaddr={GATEWAY_IFADDR}\n"
     if not path.exists() or path.read_text() != text:
         path.write_text(text)
+        return True
+    return False
+
+
+def route_net(dest_hex, mask_hex):
+    """A /proc/net/route destination and mask (little-endian hex) as a network."""
+    dest = ipaddress.IPv4Address(struct.pack("<I", int(dest_hex, 16)))
+    mask = ipaddress.IPv4Address(struct.pack("<I", int(mask_hex, 16)))
+    return ipaddress.ip_network(f"{dest}/{mask}", strict=False)
+
+
+def tun_problem():
+    """Why the relay can't have a tun for the gateway, or None."""
+    if not os.path.exists("/dev/net/tun"):
+        return "no /dev/net/tun in the container (the app's compose file must pass it, with NET_ADMIN)"
+    net = ipaddress.ip_network(GATEWAY_IFADDR, strict=False)
+    try:
+        routes = Path("/proc/net/route").read_text().splitlines()[1:]
+    except OSError:
+        return None
+    for line in routes:
+        f = line.split()
+        if len(f) < 8 or f[0] == GATEWAY_IFNAME or f[1] == "00000000":
+            continue
+        if route_net(f[1], f[7]).overlaps(net):
+            return f"{GATEWAY_IFADDR} is already used on this host by {f[0]}: set GATEWAY_IFADDR to a free range"
+    return None
 
 
 def public_ip():
@@ -222,6 +276,9 @@ def tick_router():
     if state["router_on"] and not running and due("router"):
         prepare_router()
         write_router_conf()
+        if state["gateway_on"] and tun_problem():
+            failed("router", tun_problem())
+            return
         try:
             r.start()
             backoff["router"].update(started=time.time(), running=True, error=None)
@@ -249,9 +306,57 @@ def tick_ledger():
         failed("ledger", e)
 
 
+def gateway_stop():
+    """Stop the gateway and the lease checks, and take the lease key off the ledger."""
+    g = ctl.gateway
+    g.stop()
+    problem = g.withdraw_lease_key()
+    if problem:
+        log(f"gateway: {problem}")
+    ctl.set_lease_enforcement(False)
+    ctl.leases.stop()
+    if write_router_conf():
+        ctl.router.stop()  # the watchdog starts it again without the tun
+        reset("router")
+
+
+def tick_gateway():
+    """With the gateway on: the lease service, lease checks in the relay (they need the
+    ledger's snode list), then P2Pool and the stratum proxy. The relay restarts once to
+    pick up the tun and the lease checks."""
+    if not state["gateway_on"] or not due("gateway"):
+        return
+    r = ctl.router
+    if not r.is_running() or r.stopping():
+        return
+    try:
+        if not ctl.leases.pid():
+            ctl.leases.start()
+            log("lease service started")
+        restart = write_router_conf()
+        if not ctl.ledger_enforced():
+            ctl.set_ledger_enforcement(True)
+            log("the router now uses only the ledger's snodes (lease checks need the ledger's list)")
+            restart = True
+        if not ctl.leases_enforced():
+            ctl.set_lease_enforcement(True)
+            log("the router now checks clients' access leases")
+            restart = True
+        if restart:
+            r.stop()
+            reset("router")
+            return
+        if not all(ctl.gateway.pids().values()):
+            ctl.gateway.start()
+            log(f"mining gateway started: stratum proxy on {ctl.settings['gateway_listen']}")
+        ok("gateway")
+    except (GatewayError, LeaseError, LedgerError, llarp_core.LlarpError) as e:
+        failed("gateway", e)
+
+
 def watchdog():
     while True:
-        for step in (tick_router, tick_ledger):
+        for step in (tick_router, tick_ledger, tick_gateway):
             try:
                 with lock:
                     step()
@@ -263,7 +368,8 @@ def watchdog():
 def shutdown(*_):
     log("stopping")
     with lock:
-        for name, stop in (("ledger", ctl.ledger.stop), ("router", ctl.router.stop)):
+        for name, stop in (("gateway", ctl.gateway.stop), ("leases", ctl.leases.stop),
+                           ("ledger", ctl.ledger.stop), ("router", ctl.router.stop)):
             try:
                 stop()
             except Exception as e:  # noqa: BLE001
@@ -325,10 +431,40 @@ def status():
             "p2p_port": s["ledger_p2p_port"],
             "prepared": PREPARED_FILE.read_text().strip() if PREPARED_FILE.exists() else None,
         },
+        "gateway": gateway_status(),
         "log": list(logbuf)[-12:],
     }
     _cache.update(at=time.time(), value=value)
     return value
+
+
+def gateway_status():
+    g = ctl.gateway
+    st = g.status()
+    problems = []
+    if state["gateway_on"] and not st["running"]:
+        try:
+            problems = g.problems()
+        except Exception as e:  # noqa: BLE001
+            problems = [str(e)]
+    leases = ctl.leases.status()
+    return {
+        "on": state["gateway_on"],
+        "running": st["running"],
+        "listen": st["listen"],
+        "address": f"{ctl.snode_address()}:{GATEWAY_PORT}" if ctl.snode_address() else None,
+        "clients": len(st.get("clients") or []),
+        "accepted": st.get("accepted", 0),
+        "leases_issued": (st.get("leases") or {}).get("issued", 0),
+        "issuing": (st.get("leases") or {}).get("issuing", False),
+        "wallet": st.get("wallet"),
+        "refusing": st.get("refusing"),
+        "lease_problem": st.get("lease_problem"),
+        "leases_running": leases["running"],
+        "leases_enforced": ctl.leases_enforced(),
+        "sidechain": ctl.settings["gateway_sidechain"],
+        "error": backoff.get("gateway", {}).get("error") or ("; ".join(problems) or None),
+    }
 
 
 _version = None
@@ -363,6 +499,9 @@ def log_files():
         "router": llarp_core.LOG_FILE,
         "ledger": g.home / "ledgerd.log",
         "cometbft": g.home / "cometbft.log",
+        "gateway": ctl.gateway.home / "gateway.log",
+        "p2pool": ctl.gateway.home / "p2pool.log",
+        "leases": ctl.leases.home / "leases.log",
     }
 
 
@@ -438,7 +577,26 @@ def api(method, path, body):
     elif path == "/api/deregister":
         result = {"output": g.deregister(keyfile=ctl.router_key())}
         log("deregistration sent")
+    elif path == "/api/gateway":
+        on = bool(body.get("on"))
+        if on and not ctl.snode_pubkey():
+            raise ValueError("start the router once first: the gateway signs with the snode's key")
+        state["gateway_on"] = on
+        save_state()
+        reset("gateway")
+        if on:
+            problem = tun_problem()
+            if problem:
+                state["gateway_on"] = False
+                save_state()
+                raise ValueError(problem)
+            log("mining gateway turned on")
+        else:
+            gateway_stop()
+            log("mining gateway turned off")
     elif path == "/api/enforce":
+        if not body.get("on") and state["gateway_on"]:
+            raise ValueError("turn the mining gateway off first: its lease checks need the ledger's snode list")
         version = ctl.set_ledger_enforcement(bool(body.get("on")))
         ctl.router.stop()  # the watchdog starts it again with the new setting
         reset("router")

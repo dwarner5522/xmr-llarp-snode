@@ -1,10 +1,11 @@
 # llarpd, patched for the snode ledger (M6) and access leases (G3)
 
-It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus three patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
+It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus four patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
 
 - [`patches/0001-ledger-whitelist.patch`](patches/0001-ledger-whitelist.patch) (M6, about 95 lines): a relay built from this folder **uses only snodes the LLARP snode ledger lists**.
 - [`patches/0002-access-leases.patch`](patches/0002-access-leases.patch) (G3, about 1,200 lines, most of it the new `llarp/router/lease_gate.cpp`): **a client's paths need a current access lease**, except paths straight to a mining gateway. See [Access leases (G3)](#access-leases-g3).
 - [`patches/0003-lease-gateways.patch`](patches/0003-lease-gateways.patch) (G4, about 170 lines): a client option, `lease-gateway`, so that **without a lease only sessions to the gateway build paths**.
+- [`patches/0004-lease-free-rebuild.patch`](patches/0004-lease-free-rebuild.patch) (about 10 lines): **a gateway session whose path dies without a lease builds a fresh lease-free path**, instead of rebuilding the old one.
 
 ## The ledger whitelist (M6)
 
@@ -44,6 +45,7 @@ A client has full access only while it mines through a gateway. The gateway sign
 - **Every path starts at the edge.**
 - **Without a current lease,** `.snode` sessions are built as edge → snode (only gateways accept them), and nothing else is built. With `lease-gateway=<gateway>.snode` (0003; may be repeated), only sessions to those snodes build. Without it, a session to any other snode keeps trying edge → snode builds, which the edge refuses. Those builds use up the client's build limit for its edge, so the gateway session may never rebuild after a lease runs out. The G4 client found this, and the client always sets it.
 - **With a lease,** paths are built as usual, with the configured `hops`.
+- **When a path of a gateway session dies without a lease** (0004), the session builds a new lease-free path (edge → gateway, or only the gateway when it's the edge). It used to rebuild the dead path on its old hops: a path built with a lease has several, which the edge refuses and the client skips, so the session was left with no path. The G4 test found this with the client's edge being the gateway itself (`tests/e2e/g4_client.py --edge-is-gateway`, a network with one gateway snode): the gateway stayed unreachable for minutes after a lease ran out, or for good.
 
 **Config errors:** `lease-service` without `ledger-whitelist`, or `lease-edge` without `lease-file`, stops llarpd at start.
 

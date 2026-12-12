@@ -183,6 +183,23 @@
       <table id="p-list"></table>
     </div>
 
+    <!-- the mining gateway -->
+    <div class="card wide">
+      <h2>Mining gateway</h2>
+      <div class="big" id="g-state">…</div>
+      <div class="sub" style="margin-top:4px">Lets XMR LLARP Clients pay for access by mining Monero through this snode. The hashing pays this epoch's payees directly, through P2Pool (mini sidechain). Turning it on also makes the router use only the ledger's snodes and check clients' access leases. P2Pool needs about 2.5 GB of memory.</div>
+      <div class="kv" id="g-kv">
+        <span class="k">Clients reach</span><span class="mono" id="g-addr"></span>
+        <span class="k">Miners</span><span id="g-clients"></span>
+        <span class="k">Access leases</span><span id="g-leases"></span>
+        <span class="k">Paying now</span><span class="mono" id="g-wallet"></span>
+      </div>
+      <div class="err" id="g-err"></div>
+      <div class="row">
+        <button id="g-power" onclick="gateway()">…</button>
+      </div>
+    </div>
+
     <!-- logs -->
     <div class="card wide">
       <h2>Logs</h2>
@@ -263,6 +280,12 @@ async function deregister() {
   const res = await act("/api/deregister", {});
   if (res) toast(res.output);
 }
+async function gateway() {
+  const on = !S.gateway.on;
+  if (!on && !confirm("Turn the mining gateway off? Clients mining through this snode lose access, and its lease key is taken off the ledger.")) return;
+  await act("/api/gateway", {on}, on ? "Starting the mining gateway (the router restarts once)" : "Mining gateway off");
+}
+
 async function enforce() {
   const on = !S.router.enforced;
   const res = await act("/api/enforce", {on}, on ? "The router now uses only the ledger's snodes" : "The router no longer follows the ledger");
@@ -317,6 +340,7 @@ function render() {
     $("s-total").textContent = `${xmr(sn.total)} of ${xmr(sn.required)}` + (sn.open_spots ? ` · ${sn.open_spots} open spot(s), minimum ${xmr(sn.min_contribution)}` : "");
     $("s-contrib").innerHTML = sn.contributions.map((c, i) => `<tr><td>${i === 0 ? "operator" : "contributor"}</td><td class="mono">${esc(c.address.slice(0, 16))}…</td><td class="money">${xmr(c.amount)}</td></tr>`).join("");
     $("s-enf").textContent = r.enforced ? "Stop following the ledger's snode list" : "Route only through the ledger's snodes";
+    $("s-enf").disabled = r.enforced && s.gateway.on;
   } else {
     let why = "";
     if (!r.address) why = "Waiting for the router's first start (it makes the snode key).";
@@ -328,6 +352,19 @@ function render() {
     $("s-line").textContent = l.prepared || "";
     show("s-linebox", !!(l.node && l.prepared));
   }
+
+  const g = s.gateway;
+  $("g-state").innerHTML = g.running
+    ? `<span class="dot ok"></span>Running` + (g.issuing ? " · issuing access leases" : "")
+    : g.on ? `<span class="dot wait"></span>Starting…` : `<span class="dot bad"></span>Off`;
+  show("g-kv", g.on);
+  $("g-addr").textContent = g.address || "";
+  $("g-clients").textContent = g.running ? `${g.clients} connected · ${g.accepted.toLocaleString()} pseudo-shares` : "";
+  $("g-leases").textContent = (g.running ? `${g.leases_issued} issued` : "") + (g.leases_enforced ? " · checked by the router" : g.on ? " · router checks starting…" : "");
+  $("g-wallet").textContent = g.wallet ? g.wallet.slice(0, 20) + "…" : "";
+  $("g-err").textContent = g.on ? [g.error, g.lease_problem, g.refusing].filter(Boolean).join("; ") : "";
+  $("g-power").textContent = g.on ? "Turn off" : "Turn on";
+  $("g-power").className = g.on ? "" : "green";
 
   const pay = l.payees;
   $("p-epoch").textContent = pay ? `epoch ${pay.epoch}` : "";

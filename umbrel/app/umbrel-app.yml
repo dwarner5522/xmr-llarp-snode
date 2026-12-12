@@ -5,11 +5,13 @@ storage:
   dataRoot: data
 category: networking
 name: XMR LLARP Snode
-version: "0.1.0"
+version: "0.2.0"
 tagline: Run an LLARP service node backed by Monero stakes
 description: >-
   Runs an XMR LLARP service node: a relay on the LLARP onion network, plus a node of the snode
-  ledger, which records registrations, stakes and payouts.
+  ledger, which records registrations, stakes and payouts. It can also run a mining gateway,
+  so XMR LLARP Clients pay for network access by mining Monero through it: the hashing pays
+  each epoch's payee snodes directly, through P2Pool.
 
 
   There's no wallet in this app. The snode is registered, staked and paid like any other, from
@@ -21,8 +23,9 @@ description: >-
 
 
   Uses your Umbrel's Monero Node app. Forward UDP 1091 (the relay) and TCP 26666 (the ledger) on
-  your home router to your Umbrel. Desktop XMR LLARP Wallets on your network can use this
-  snode's ledger at port 26667.
+  your home router to your Umbrel. Desktop XMR LLARP Wallets and Clients on your network can use
+  this snode's ledger at port 26667. The mining gateway is off until you turn it on; P2Pool
+  needs about 2.5 GB of memory and a synced Monero node.
 
 
   Development release: the ledger is a test network, and the software hasn't been reviewed for
@@ -31,7 +34,10 @@ description: >-
 
   Works on umbrelOS 1.0 and later and on Umbrel 0.5.4. It can run next to the LLARP app.
 releaseNotes: >-
-  First release.
+  Adds the mining gateway (off until you turn it on): P2Pool on your Monero node, a stratum
+  proxy for XMR LLARP Clients and the access-lease service. Turning it on also makes the relay
+  use only the ledger's snodes and check clients' access leases. The relay now needs a tun
+  device, which this version's compose file passes in.
 developer: dwarner5522
 website: https://github.com/dwarner5522/xmr-llarp-snode
 dependencies:

@@ -1,7 +1,7 @@
-# XMR LLARP Snode for Umbrel: llarpd (relay, with the M6 ledger-whitelist patch),
-# cometbft, llarp-ledgerd and monero-wallet-rpc (only the ledger's proof checker: an empty
-# wallet, no funds), run by umbrel/xmr_umbrel_node.py. No snode wallet: operators use the
-# XMR LLARP Wallet.
+# XMR LLARP Snode for Umbrel: llarpd (relay, with the ledger-whitelist and access-lease
+# patches), cometbft, llarp-ledgerd, monero-wallet-rpc (only the ledger's proof checker: an
+# empty wallet, no funds) and the patched P2Pool for the mining gateway, run by
+# umbrel/xmr_umbrel_node.py. No snode wallet: operators use the XMR LLARP Wallet.
 # Build from the xmr-llarp-snode directory:  docker build -f umbrel/Dockerfile .
 # Builds for linux/amd64 and linux/arm64.
 
@@ -39,6 +39,26 @@ RUN ldd /usr/local/bin/llarpd | awk '/=> \// {print $3}' | xargs -r realpath \
       | while read -r lib; do dpkg -S "$lib" 2>/dev/null || dpkg -S "${lib#/usr}"; done \
       | cut -d: -f1 | sort -u > /llarpd-deps.txt \
  && cat /llarpd-deps.txt
+
+# ---------------------------------------------------------------- P2Pool (patched)
+# p2pool/build.sh: the pinned release plus the wallet console-command patch, linked with
+# Debian's libuv, libzmq and libcurl (P2Pool's default)
+FROM debian:trixie-slim AS p2pool
+RUN apt-get update -q \
+ && apt-get install -y -q --no-install-recommends \
+      build-essential cmake git pkg-config ca-certificates file \
+      libuv1-dev libzmq3-dev libcurl4-openssl-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY p2pool/build.sh /src/p2pool/build.sh
+COPY p2pool/patches /src/p2pool/patches
+RUN /src/p2pool/build.sh \
+ && install -m 755 /src/p2pool/bin/p2pool /usr/local/bin/p2pool \
+ && strip /usr/local/bin/p2pool \
+ && rm -rf /src/p2pool/work
+RUN ldd /usr/local/bin/p2pool | awk '/=> \// {print $3}' | xargs -r realpath \
+      | while read -r lib; do dpkg -S "$lib" 2>/dev/null || dpkg -S "${lib#/usr}"; done \
+      | cut -d: -f1 | sort -u > /p2pool-deps.txt \
+ && cat /p2pool-deps.txt
 
 # ---------------------------------------------------------------- llarp-ledgerd, cometbft
 FROM golang:1.27-trixie AS go
@@ -78,17 +98,20 @@ RUN case "$TARGETARCH" in \
 FROM debian:trixie-slim
 
 COPY --from=llarpd /llarpd-deps.txt /tmp/llarpd-deps.txt
+COPY --from=p2pool /p2pool-deps.txt /tmp/p2pool-deps.txt
 # geoip-database: llarpd segfaults picking path hops without /usr/share/GeoIP/GeoIP.dat
 RUN apt-get update -q \
  && apt-get install -y -q --no-install-recommends \
-      $(cat /tmp/llarpd-deps.txt) geoip-database python3 procps ca-certificates \
- && rm -rf /var/lib/apt/lists/* /tmp/llarpd-deps.txt
+      $(cat /tmp/llarpd-deps.txt /tmp/p2pool-deps.txt | sort -u) geoip-database python3 procps ca-certificates \
+ && rm -rf /var/lib/apt/lists/* /tmp/llarpd-deps.txt /tmp/p2pool-deps.txt
 
 COPY --from=llarpd /usr/local/bin/llarpd /usr/local/bin/llarpd
 COPY --from=go /out/llarp-ledgerd /out/cometbft /usr/local/bin/
 COPY --from=monero /usr/local/bin/monero-wallet-rpc /usr/local/bin/monero-wallet-rpc
-RUN ! ldd /usr/local/bin/llarpd | grep "not found" \
- && llarpd --version && cometbft version && llarp-ledgerd 2>&1 | head -1; monero-wallet-rpc --version
+COPY --from=p2pool /usr/local/bin/p2pool /usr/local/bin/p2pool
+RUN ! ldd /usr/local/bin/llarpd /usr/local/bin/p2pool | grep "not found" \
+ && llarpd --version && cometbft version && p2pool --version | head -1 \
+ && llarp-ledgerd 2>&1 | head -1; monero-wallet-rpc --version
 
 COPY xmrsnode /app/xmrsnode
 COPY bootstrap /app/bootstrap
@@ -97,9 +120,9 @@ COPY umbrel/web /app/umbrel/web
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 XMR_DATA=/data \
     LLARPD=/usr/local/bin/llarpd MONERO_WALLET_RPC=/usr/local/bin/monero-wallet-rpc \
-    COMETBFT=/usr/local/bin/cometbft LEDGERD=/usr/local/bin/llarp-ledgerd
+    COMETBFT=/usr/local/bin/cometbft LEDGERD=/usr/local/bin/llarp-ledgerd P2POOL=/usr/local/bin/p2pool
 LABEL org.opencontainers.image.source="https://github.com/dwarner5522/xmr-llarp-snode" \
-      org.opencontainers.image.description="XMR LLARP Snode for Umbrel: an XMR LLARP service node (relay and snode-ledger node)" \
+      org.opencontainers.image.description="XMR LLARP Snode for Umbrel: an XMR LLARP service node (relay, snode-ledger node and mining gateway)" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 VOLUME /data
 ENTRYPOINT ["python3"]

@@ -1,0 +1,32 @@
+XMR-LLARP (G4): rebuild a session's path without a lease
+
+A snode session's path that dies is rebuilt on the same hops (Path::Rebuild). A path built
+while the client had a lease usually has several hops; once the lease is gone the edge
+refuses those, and Builder::Build skips them, so the session was left with no path and
+nothing building. With the edge being the gateway itself (one gateway snode on the ledger),
+the gateway stayed unreachable for minutes after a lease ran out, or for good.
+
+Without a current lease, a dying path of a session that may build lease-free (a session to
+a gateway) now builds a fresh path with BuildOne, which gives edge -> gateway (or just the
+gateway when it is the edge).
+
+diff --git a/llarp/exit/session.cpp b/llarp/exit/session.cpp
+index f9c315ba9..0ed4b2397 100644
+--- a/llarp/exit/session.cpp
++++ b/llarp/exit/session.cpp
+@@ -37,6 +37,15 @@ namespace llarp
+     void
+     BaseSession::HandlePathDied(path::Path_ptr p)
+     {
++      // XMR-LLARP (G4): a path built while the client had a lease can't be rebuilt on
++      // the same hops once the lease is gone (the edge refuses it, and Build() skips it);
++      // build a fresh lease-free one instead (edge, then the gateway)
++      if (const auto gate = m_router->leaseGate;
++          gate and gate->LeaseEdge() and not gate->HaveLease() and LeaseFreeCapable())
++      {
++        BuildOne();
++        return;
++      }
+       p->Rebuild();
+     }
+ 

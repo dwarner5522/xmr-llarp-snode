@@ -23,17 +23,24 @@ services:
   # on 26667 for desktop wallets; a monero-wallet-rpc with an empty wallet checks proofs).
   # No snode wallet: the operator registers and stakes from the XMR LLARP Wallet. Host network: the relay
   # and the ledger must be reachable from the internet. It talks to the Monero app's node.
+  # The optional mining gateway runs P2Pool on that node (full RPC and its ZMQ feed) and
+  # gives the relay a tun interface (NET_ADMIN, /dev/net/tun) where clients reach it.
   node:
     image: ghcr.io/dwarner5522/xmr-llarp-snode-umbrel:0.1.0@sha256:5376481d3617f00a50fc12e5fae93388eb979ee13bd72f78250418ca36c762ff
     network_mode: host
     init: true
     restart: on-failure
     stop_grace_period: 60s
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
     environment:
       MONERO_HOST: ${APP_MONERO_NODE_IP}
       MONERO_RPC_PORT: ${APP_MONERO_RPC_PORT}
       MONERO_RPC_USER: ${APP_MONERO_RPC_USER}
       MONERO_RPC_PASS: ${APP_MONERO_RPC_PASS}
       MONERO_NETWORK: ${APP_MONERO_NETWORK}
+      MONERO_ZMQ_PORT: ${APP_MONERO_ZMQ_PORT:-18083}
     volumes:
       - ${APP_DATA_DIR}/data:/data

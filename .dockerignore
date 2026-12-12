@@ -4,5 +4,7 @@
 llarpd/work
 llarpd/bin
 ledgerd/bin
+p2pool/work
+p2pool/bin
 tests
 *.log
