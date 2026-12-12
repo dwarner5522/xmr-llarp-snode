@@ -83,6 +83,34 @@ DEFAULT_SETTINGS = {
     "llarpd_patched": str(Path(__file__).resolve().parent.parent / "llarpd" / "bin" / "llarpd"),
     "ledger_whitelist": str(CONFIG_DIR / "ledger" / "whitelist.txt"),
     "ledger_abci": "tcp://127.0.0.1:26668",
+    # G1: the mining gateway (gateway.py). Clients mine through the stratum proxy at
+    # gateway_listen; it pays this epoch's payees through the patched P2Pool, which needs a
+    # full local monerod with ZMQ (--zmq-pub tcp://...:gateway_zmq_port).
+    "p2pool": str(Path(__file__).resolve().parent.parent / "p2pool" / "bin" / "p2pool"),
+    "gateway_home": str(CONFIG_DIR / "gateway"),
+    "gateway_listen": "127.0.0.1:3340",  # clients connect here (over LLARP from G3/G4 on)
+    "gateway_p2pool_stratum": "127.0.0.1:3341",  # P2Pool's own stratum: localhost only
+    "gateway_sidechain": "mini",  # main, mini, nano, or a P2Pool sidechain config file
+    "gateway_p2p": "",  # P2Pool's sidechain P2P [ip:]port; empty: P2Pool's default
+    "gateway_peers": "",  # extra P2Pool peers, comma-separated ip:port
+    # P2Pool's monerod as host:port (full RPC); empty: the node the wallet uses
+    "gateway_monerod": "",
+    "gateway_zmq_port": 18083,  # that monerod's --zmq-pub port
+    "gateway_light_mode": False,  # P2Pool checks hashes with 256 MB instead of 2 GB (slower)
+    "gateway_rotate_seconds": 20,  # how often the payout wallet may change
+    # access parameters (SNODE_WALLET_PLAN.md Section 5). From G2 the ledger's values
+    # (/leases) win; these are only used when the ledger doesn't give them.
+    # a client at min_hashrate (H/s) finds a pseudo-share about every pseudo_share_seconds
+    "min_hashrate": 500,
+    "pseudo_share_seconds": 10,
+    # G2: the lease service every snode that admits clients runs (leases.py): a local API
+    # for the router's lease checks, and a public gossip endpoint other snodes post lease
+    # claims to. leases_public is that endpoint's address as others reach it (host:port),
+    # published on the ledger; empty: not published, so other snodes can't warn this one.
+    "leases_home": str(CONFIG_DIR / "leases"),
+    "leases_listen": "127.0.0.1:3345",
+    "leases_gossip_listen": "0.0.0.0:3346",
+    "leases_public": "",
 }
 
 
@@ -139,9 +167,10 @@ class Settings:
             raise KeyError(f"unknown setting: {key}")
         if key == "network" and value not in NETWORKS:
             raise ValueError(f"network must be one of: {', '.join(NETWORKS)}")
-        if key in ("daemon_port", "wallet_port", "ledger_p2p_port", "checker_port") and value not in (None, ""):
+        if key in ("daemon_port", "wallet_port", "ledger_p2p_port", "checker_port", "gateway_zmq_port",
+                   "gateway_rotate_seconds", "min_hashrate", "pseudo_share_seconds") and value not in (None, ""):
             value = int(value)
-        if key in ("daemon_ssl", "daemon_trusted") and isinstance(value, str):
+        if key in ("daemon_ssl", "daemon_trusted", "gateway_light_mode") and isinstance(value, str):
             low = value.lower()
             if low not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
                 raise ValueError(f"{key} must be true or false")

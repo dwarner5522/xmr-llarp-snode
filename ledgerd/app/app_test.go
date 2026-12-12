@@ -979,6 +979,16 @@ func TestWhitelistText(t *testing.T) {
 	if !strings.Contains(text, "\nactive "+a.pk+"\n") || !strings.Contains(text, "\npending "+b.pk+"\n") {
 		t.Fatalf("whitelist:\n%s", text)
 	}
+	if strings.Contains(text, "gateway ") {
+		t.Fatalf("no snode has a lease key yet:\n%s", text)
+	}
+	// G3: an active snode with a lease key is a mining gateway
+	h.app.committed.Snodes[a.pk].LeaseKey = "ab"
+	h.app.committed.Snodes[b.pk].LeaseKey = "cd" // pending: not a gateway
+	text = WhitelistText(h.app.committed)
+	if !strings.HasSuffix(text, "\ngateway "+a.pk+"\n") || strings.Contains(text, "gateway "+b.pk) {
+		t.Fatalf("whitelist:\n%s", text)
+	}
 	// llarpd skips comment lines; everything else is "<kind> <64 hex>"
 	for _, line := range strings.Split(strings.TrimSpace(text), "\n")[1:] {
 		f := strings.Fields(line)

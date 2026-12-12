@@ -1,0 +1,136 @@
+diff --git a/src/console_commands.cpp b/src/console_commands.cpp
+index 89527f6..10f6012 100644
+--- a/src/console_commands.cpp
++++ b/src/console_commands.cpp
+@@ -165,7 +165,7 @@ typedef struct cmd {
+ 	cmdfunc *func;
+ } cmd;
+ 
+-static cmdfunc do_help, do_status, do_loglevel, do_addpeers, do_droppeers, do_showpeers, do_showworkers, do_showbans, do_showhosts, do_nexthost, do_outpeers, do_inpeers, do_inpeers_localhost, do_exit, do_version;
++static cmdfunc do_wallet, do_help, do_status, do_loglevel, do_addpeers, do_droppeers, do_showpeers, do_showworkers, do_showbans, do_showhosts, do_nexthost, do_outpeers, do_inpeers, do_inpeers_localhost, do_exit, do_version;
+ 
+ #ifdef WITH_RANDOMX
+ static cmdfunc do_start_mining, do_stop_mining;
+@@ -189,6 +189,7 @@ static cmd cmds[] = {
+ 	{ STRCONST("start_mining"), "<threads>", "start mining", do_start_mining },
+ 	{ STRCONST("stop_mining"), "", "stop mining", do_stop_mining },
+ #endif
++	{ STRCONST("wallet"), "<address>", "switch the mining wallet (XMR-LLARP)", do_wallet },
+ 	{ STRCONST("exit"), "", "terminate p2pool", do_exit },
+ 	{ STRCONST("version"), "", "show p2pool version", do_version },
+ 	{ STRCNULL, NULL, NULL, NULL }
+@@ -407,6 +408,21 @@ static void do_stop_mining(p2pool* m_pool, const char* /*args*/)
+ }
+ #endif
+ 
++// XMR-LLARP: the mining gateway rotates the payout among the payees' contributors
++static void do_wallet(p2pool* m_pool, const char* args)
++{
++	while (*args == ' ') {
++		++args;
++	}
++	char address[Wallet::ADDRESS_LENGTH + 1] = {};
++	for (int i = 0; (i < Wallet::ADDRESS_LENGTH) && args[i] && (args[i] > ' '); ++i) {
++		address[i] = args[i];
++	}
++	if (m_pool->set_mining_wallet_async(address)) {
++		LOGINFO(0, "wallet: switching to " << static_cast<const char*>(address));
++	}
++}
++
+ static void do_exit(p2pool *m_pool, const char * /* args */)
+ {
+ 	m_pool->stop();
+diff --git a/src/p2pool.cpp b/src/p2pool.cpp
+index 29231a0..fafd71e 100644
+--- a/src/p2pool.cpp
++++ b/src/p2pool.cpp
+@@ -169,6 +169,7 @@ p2pool::p2pool(const Params& params)
+ 
+ #if defined(WITH_RANDOMX) && !defined(P2POOL_UNIT_TESTS)
+ 	uv_mutex_init_checked(&m_minerLock);
++	uv_mutex_init_checked(&m_pendingWalletLock);
+ #endif
+ 
+ 	uv_mutex_init_checked(&m_submitBlockDataLock);
+@@ -260,6 +261,7 @@ p2pool::~p2pool()
+ 
+ #if defined(WITH_RANDOMX) && !defined(P2POOL_UNIT_TESTS)
+ 	uv_mutex_destroy(&m_minerLock);
++	uv_mutex_destroy(&m_pendingWalletLock);
+ #endif
+ 
+ 	uv_mutex_destroy(&m_submitBlockDataLock);
+@@ -1232,8 +1234,46 @@ void p2pool::update_block_template_async(bool is_alternative_block)
+ 	}
+ }
+ 
++bool p2pool::set_mining_wallet_async(const char* address)
++{
++	Wallet w{ nullptr };
++	if (!address || !w.decode(address)) {
++		LOGWARN(0, "wallet: invalid address");
++		return false;
++	}
++	if (w.get_type() != m_params.m_miningWallet.get_type()) {
++		LOGWARN(0, "wallet: the address is for a different Monero network");
++		return false;
++	}
++	// Only primary addresses: a subaddress needs its main address too (see --subaddress)
++	char buf[Wallet::ADDRESS_LENGTH];
++	w.encode(buf);
++	if (memcmp(buf, address, Wallet::ADDRESS_LENGTH) != 0) {
++		LOGWARN(0, "wallet: only primary addresses can be mined to");
++		return false;
++	}
++	{
++		MutexLock lock(m_pendingWalletLock);
++		m_pendingWallet = w;
++		m_hasPendingWallet = true;
++	}
++	update_block_template_async();
++	return true;
++}
++
+ void p2pool::update_block_template()
+ {
++	if (m_hasPendingWallet.exchange(false)) {
++		MutexLock lock(m_pendingWalletLock);
++		Params& p = const_cast<Params&>(m_params);
++		p.m_mainWallet = m_pendingWallet;
++		p.m_miningWallet = m_pendingWallet;
++		char buf[Wallet::ADDRESS_LENGTH];
++		m_pendingWallet.encode(buf);
++		p.m_displayWallet.assign(buf, Wallet::ADDRESS_LENGTH);  // same length: no reallocation
++		LOGINFO(0, "mining wallet is now " << p.m_displayWallet);
++	}
++
+ 	MinerData data = miner_data();
+ 
+ 	if (m_updateSeed.exchange(false)) {
+diff --git a/src/p2pool.h b/src/p2pool.h
+index b61e6b3..7d39265 100644
+--- a/src/p2pool.h
++++ b/src/p2pool.h
+@@ -111,6 +111,10 @@ public:
+ 	bool submit_sidechain_block(uint32_t template_id, uint32_t nonce, uint32_t extra_nonce);
+ 
+ 	void update_block_template_async(bool is_alternative_block = false);
++
++	// XMR-LLARP: switch the mining wallet at runtime. Applied on the main loop at the next
++	// block template update; shares already submitted keep paying the old wallet.
++	bool set_mining_wallet_async(const char* address);
+ 	void update_block_template();
+ 
+ 	// TODO refactor this bullshit later
+@@ -245,6 +249,10 @@ private:
+ 
+ #if defined(WITH_RANDOMX) && !defined(P2POOL_UNIT_TESTS)
+ 	uv_mutex_t m_minerLock;
++
++	uv_mutex_t m_pendingWalletLock;
++	Wallet m_pendingWallet{ nullptr };
++	std::atomic<bool> m_hasPendingWallet{ false };
+ 	Miner* m_miner = nullptr;
+ #endif
+ 

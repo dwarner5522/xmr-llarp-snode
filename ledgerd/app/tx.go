@@ -23,6 +23,7 @@ const (
 	TxValidatorJoin = "validator_join" // snode key: this snode runs a ledger node and will validate
 	TxHealthVote    = "health_vote"    // later
 	TxPaymentProof  = "payment_proof"  // anyone: a payer's Monero tx proofs that a payee snode's contributors were paid
+	TxLeaseConfig   = "lease_config"   // snode key: its lease-signing key and lease gossip address (G2)
 )
 
 // Tx is the envelope for every ledger transaction. Signer and Sig (the snode's LLARP
@@ -110,6 +111,16 @@ type PaymentOutput struct {
 	Address string `json:"address"`
 	Amount  uint64 `json:"amount"`
 	Proof   string `json:"proof"`
+}
+
+// LeaseConfigBody sets a snode's lease-signing key and gossip address. Both are given
+// in full every time (empty clears); Nonce must be larger than the last one applied,
+// so an old configuration can't be replayed.
+type LeaseConfigBody struct {
+	SnodePubkey string `json:"snode_pubkey"`
+	LeaseKey    string `json:"lease_key"`
+	Gossip      string `json:"gossip"`
+	Nonce       uint64 `json:"nonce"`
 }
 
 type AnchorBody struct {
@@ -301,6 +312,7 @@ type Parsed struct {
 	Anchor     *AnchorBody
 	Join       *ValidatorJoinBody
 	Payment    *PaymentProofBody
+	LeaseCfg   *LeaseConfigBody
 	Entries    []ReserveProofEntry // from the reserve proof, if any
 }
 
@@ -515,6 +527,32 @@ func Parse(chainID string, params Params, raw []byte) (*Parsed, error) {
 			}
 		}
 		p.Payment = &b
+	case TxLeaseConfig:
+		var b LeaseConfigBody
+		if err := strictUnmarshal(tx.Body, &b); err != nil {
+			return nil, err
+		}
+		if err := verifySig(chainID, TxLeaseConfig, tx.Body, tx.Signer, tx.Sig); err != nil {
+			return nil, err
+		}
+		if tx.Signer != b.SnodePubkey {
+			return nil, errors.New("lease_config must be signed by the snode's own key")
+		}
+		if b.Nonce == 0 {
+			return nil, errors.New("lease_config needs a nonce")
+		}
+		if b.LeaseKey != "" {
+			if _, err := ParseLeaseKey(b.LeaseKey); err != nil {
+				return nil, err
+			}
+		}
+		if b.Gossip != "" {
+			if err := validGossip(b.Gossip); err != nil {
+				return nil, err
+			}
+		}
+		keySigned = true
+		p.LeaseCfg = &b
 	case TxHealthVote:
 		return nil, errNotYet
 	default:

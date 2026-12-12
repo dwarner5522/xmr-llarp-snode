@@ -48,6 +48,13 @@ type Params struct {
 
 	// payment proofs for an epoch are accepted for this many epochs (M7)
 	PaymentWindowEpochs int64 `json:"payment_window_epochs"`
+
+	// Mining for access (G2): a client keeps access while its gateway measures at least
+	// MinHashrate; leases last at most LeaseSeconds and are renewed every half of it;
+	// a client at MinHashrate finds a pseudo-share about every PseudoShareSeconds.
+	MinHashrate        uint64 `json:"min_hashrate"`
+	LeaseSeconds       int64  `json:"lease_seconds"`
+	PseudoShareSeconds int64  `json:"pseudo_share_seconds"`
 }
 
 // DefaultParams: 50 XMR, operator at least 25 %, at most 10 contributors (decided
@@ -67,6 +74,10 @@ var DefaultParams = Params{
 	MaxMissedBps:     5000,
 
 	PaymentWindowEpochs: 10,
+
+	MinHashrate:        500,
+	LeaseSeconds:       120,
+	PseudoShareSeconds: 10,
 }
 
 func (p Params) Validate() error {
@@ -89,6 +100,12 @@ func (p Params) Validate() error {
 		return errors.New("max_missed_bps must be 1..10000")
 	case p.PaymentWindowEpochs < 1:
 		return errors.New("payment_window_epochs must be positive")
+	case p.MinHashrate == 0:
+		return errors.New("min_hashrate must be positive")
+	case p.LeaseSeconds < 20 || p.LeaseSeconds%2 != 0:
+		return errors.New("lease_seconds must be even and at least 20")
+	case p.PseudoShareSeconds < 1 || p.PseudoShareSeconds*2 > p.LeaseSeconds:
+		return errors.New("pseudo_share_seconds must be 1..lease_seconds/2")
 	}
 	return nil
 }
@@ -129,6 +146,13 @@ type Snode struct {
 	// joined the validator committee (validator_join); cleared when it misses too many
 	// blocks or stops being active, so it must join again
 	Validator bool `json:"validator"`
+
+	// lease_config (G2): the gateway's lease-signing key (RSA modulus, hex; only snodes
+	// that run a mining gateway) and the host:port of its lease service's gossip
+	// endpoint (every snode that admits clients). LeaseNonce orders the updates.
+	LeaseKey   string `json:"lease_key,omitempty"`
+	Gossip     string `json:"gossip,omitempty"`
+	LeaseNonce uint64 `json:"lease_nonce,omitempty"`
 }
 
 func (sn *Snode) Total() uint64 {
@@ -541,12 +565,17 @@ func (s *State) updateCommittee() []abcitypes.ValidatorUpdate {
 
 // WhitelistText is the ledger's snode list in the format llarpd's [router]
 // ledger-whitelist option reads: "active <pubkey>" (may carry paths) and
-// "pending <pubkey>" (registered, may connect, carries no paths), sorted.
+// "pending <pubkey>" (registered, may connect, carries no paths), sorted; and (G3)
+// "gateway <pubkey>" for each active snode with a lease key, a mining gateway that clients
+// without a lease may still reach.
 func WhitelistText(s *State) string {
-	var active, pending []string
+	var active, pending, gateways []string
 	for pk, sn := range s.Snodes {
 		if sn.Status == StatusActive {
 			active = append(active, pk)
+			if sn.LeaseKey != "" {
+				gateways = append(gateways, pk)
+			}
 		} else {
 			pending = append(pending, pk)
 		}
@@ -560,6 +589,10 @@ func WhitelistText(s *State) string {
 	}
 	for _, pk := range pending {
 		b.WriteString("pending " + pk + "\n")
+	}
+	sort.Strings(gateways)
+	for _, pk := range gateways {
+		b.WriteString("gateway " + pk + "\n")
 	}
 	return b.String()
 }

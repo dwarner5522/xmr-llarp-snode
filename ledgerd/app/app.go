@@ -308,7 +308,7 @@ func view(st *State, sn *Snode) SnodeView {
 }
 
 // Query paths: /state, /params, /snodes, /snode/<pubkey>, /payees, /schedule, /payments,
-// /rewards/<address>, /validators, /keyimage/<hex>.
+// /rewards/<address>, /validators, /keyimage/<hex>, /leases.
 func (a *App) Query(_ context.Context, req *abcitypes.RequestQuery) (*abcitypes.ResponseQuery, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -367,6 +367,18 @@ func (a *App) Query(_ context.Context, req *abcitypes.RequestQuery) (*abcitypes.
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i]["pubkey"].(string) < list[j]["pubkey"].(string) })
 		v = map[string]any{"epoch": st.Epoch, "blocks_this_epoch": st.EpochBlocks, "validators": list}
+	case req.Path == "/leases":
+		// what routers and clients need to check leases: the parameters, and every
+		// active snode's lease key and gossip address
+		list := []map[string]any{}
+		for _, sn := range st.Snodes {
+			if sn.Status == StatusActive {
+				list = append(list, map[string]any{"snode": sn.Pubkey, "lease_key": sn.LeaseKey, "gossip": sn.Gossip})
+			}
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i]["snode"].(string) < list[j]["snode"].(string) })
+		v = map[string]any{"chain_id": a.chainID, "min_hashrate": st.Params.MinHashrate, "lease_seconds": st.Params.LeaseSeconds,
+			"pseudo_share_seconds": st.Params.PseudoShareSeconds, "snodes": list}
 	case strings.HasPrefix(req.Path, "/keyimage/"):
 		ki := strings.TrimPrefix(req.Path, "/keyimage/")
 		v = map[string]any{"snode": st.KeyImages[ki], "cooldown_until": st.Cooldown[ki]}
@@ -589,6 +601,25 @@ func apply(st *State, p *Parsed) (uint32, string) {
 			st.Payments = append([]Payment{}, st.Payments[n:]...)
 		}
 		return CodeOK, fmt.Sprintf("credited %s XMR to the snode's epoch %d payout", xmr(credit), b.Epoch)
+
+	case p.LeaseCfg != nil:
+		b := p.LeaseCfg
+		sn, ok := st.Snodes[b.SnodePubkey]
+		switch {
+		case !ok:
+			return CodeRejected, "unknown snode"
+		case b.Nonce <= sn.LeaseNonce:
+			return CodeRejected, "an equal or newer lease_config was already applied"
+		}
+		if b.LeaseKey != "" {
+			for pk, other := range st.Snodes {
+				if pk != sn.Pubkey && other.LeaseKey == b.LeaseKey {
+					return CodeRejected, "another snode already uses that lease key"
+				}
+			}
+		}
+		sn.LeaseKey, sn.Gossip, sn.LeaseNonce = b.LeaseKey, b.Gossip, b.Nonce
+		return CodeOK, "lease configuration set"
 
 	case p.Anchor != nil:
 		if p.Anchor.Height <= st.Anchor.Height {

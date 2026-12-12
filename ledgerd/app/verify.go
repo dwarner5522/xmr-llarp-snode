@@ -78,6 +78,8 @@ func verifyExternal(m Monero, chainID string, params Params, p *Parsed) error {
 			}
 		}
 		return errors.New("that transaction doesn't spend that key image")
+	case p.LeaseCfg != nil: // the snode key's signature is all there is
+		return nil
 	case p.Join != nil:
 		return nil // signed by the snode key: nothing to ask Monero
 	case p.Payment != nil:

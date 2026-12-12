@@ -164,6 +164,10 @@ class Ledger:
             "min_validators": int(min_validators),
             "max_validators": 100,
             "max_missed_bps": 5000,
+            # G2: access by mining (the gateway's leases)
+            "min_hashrate": int(self.s["min_hashrate"]),
+            "lease_seconds": 120,
+            "pseudo_share_seconds": int(self.s["pseudo_share_seconds"]),
         }
         out = subprocess.run([self.s["cometbft"], "init", "--home", str(self.home)], capture_output=True, text=True)
         if out.returncode != 0:

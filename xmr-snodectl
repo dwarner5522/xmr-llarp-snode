@@ -2,8 +2,10 @@
 """xmr-snodectl: command line control for an xmr-llarp-snode service node.
 
 Router (llarpd in relay mode), Monero wallet (monero-wallet-rpc connected to your own
-Monero node), and the snode ledger (registration and staking). Shares its settings and
-running services with the GUI.
+Monero node), the snode ledger (registration and staking), and the mining gateway
+(clients mine through P2Pool to pay this epoch's payees, and get access leases while
+they keep hashing), and the lease service (checks leases; shares lease claims with the
+other snodes). Shares its settings and running services with the GUI.
 """
 
 import argparse
@@ -15,6 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from xmrsnode import __version__  # noqa: E402
 from xmrsnode.core import SnodeController  # noqa: E402
+from xmrsnode.gateway import GatewayError  # noqa: E402
+from xmrsnode.leases import LeaseError  # noqa: E402
 from xmrsnode.ledger import LedgerError  # noqa: E402
 from xmrsnode.llarp_core import LlarpError  # noqa: E402
 from xmrsnode.settings import DEFAULT_SETTINGS  # noqa: E402
@@ -400,6 +404,92 @@ def cmd_router(ctl, args):
         print(f"generated {cfg}")
 
 
+def cmd_gateway(ctl, args):
+    g = ctl.gateway
+    if args.action == "start":
+        g.start()
+        st = g.status()
+        print(f"gateway running: clients mine at {st['listen']} (pseudo-share difficulty {st['difficulty']})")
+    elif args.action == "stop":
+        g.stop()
+        print("gateway stopped")
+    elif args.action == "problems":
+        problems = g.problems()
+        print("\n".join(problems) if problems else "ready to start")
+    elif args.action == "status":
+        st = g.status()
+        if args.json:
+            print(json.dumps(st, indent=2, default=str))
+            return
+        if not st["running"]:
+            print("gateway: " + red("stopped") + (f" (p2pool {st['pids']['p2pool']} still running)" if st["pids"]["p2pool"] else ""))
+            return
+        print(f"gateway: running at {st['listen']}, epoch {st.get('epoch')}, pseudo-share difficulty {st['difficulty']}")
+        if st.get("refusing"):
+            print(red(f"  refusing clients: {st['refusing']}"))
+        print(f"  mining to {st.get('wallet')} ({st.get('switches', 0)} switches)")
+        for p in st.get("payouts", []):
+            print(f"  {p['address'][:16]}…  target {p['weight'] * 100:6.2f}%  mined {p['share'] * 100:6.2f}%  ({p['work']:,} hashes)")
+        clients = st.get("clients", [])
+        print(f"  {len(clients)} client(s), {st.get('accepted', 0)} pseudo-shares accepted")
+        le = st.get("leases") or {}
+        if le.get("issuing"):
+            print(f"  leases: issuing ({le.get('issued', 0)} so far, {le.get('lease_seconds')} s each)")
+        else:
+            print(red("  leases: not issuing") + (f" ({st['lease_problem']})" if st.get("lease_problem") else ""))
+        for c in clients:
+            ok = "ok" if c["meets_minimum"] else red("below minimum")
+            print(f"    {c['id']} {c['peer']}  {c['hashrate']:,.0f} H/s ({ok})  {c['accepted']} accepted, {c['rejected']} rejected, "
+                  f"{c.get('leases', 0)} lease(s)  {dim(c['agent'])}")
+        p2 = st.get("p2pool") or {}
+        if p2:
+            print(dim(f"  p2pool: {p2.get('shares_found', 0)} shares found, {p2.get('shares_failed', 0)} failed, "
+                      f"{p2.get('connections', 0)} connection(s)"))
+
+
+def cmd_leases(ctl, args):
+    ls = ctl.leases
+    if args.action == "start":
+        ls.start()
+        st = ls.status()
+        print(f"lease service running: local {st['listen']}, gossip {st['gossip'] or '(not published)'}")
+        if st.get("problem"):
+            print(red(f"  {st['problem']}"))
+    elif args.action == "stop":
+        ls.stop()
+        print("lease service stopped")
+    elif args.action == "status":
+        st = ls.status()
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return
+        if not st["running"]:
+            print("lease service: " + red("stopped"))
+            return
+        print(f"lease service: running at {st['listen']}, chain {st.get('chain_id')}")
+        print(f"  {st.get('active_snodes', 0)} active snode(s): {st.get('gateways', 0)} gateway(s), "
+              f"{st.get('gossip_peers', 0)} with gossip; leases last {st.get('lease_seconds')} s")
+        print(f"  {st.get('claims', 0)} lease(s) in use; {json.dumps(st.get('stats', {}))}")
+        print(f"  router lease checks (G3): {'on' if ctl.leases_enforced() else 'off'}")
+        if st.get("problem"):
+            print(red(f"  {st['problem']}"))
+    elif args.action == "enforce":
+        if args.file not in ("on", "off"):
+            raise LeaseError("enforce on|off")
+        version = ctl.set_lease_enforcement(args.file == "on")
+        if version:
+            print(f"lease checks on ({version}): restart the router to apply")
+        else:
+            print("lease checks off: restart the router to apply")
+    elif args.action == "check":
+        if not args.file:
+            raise LeaseError("check needs a lease file (lease.json)")
+        res = ls.check(json.loads(Path(args.file).read_text()))
+        print(json.dumps(res))
+        if not res.get("ok"):
+            sys.exit(1)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="xmr-snodectl", description=__doc__.splitlines()[0])
     ap.add_argument("--version", action="version", version=__version__)
@@ -469,10 +559,21 @@ def main():
     s.add_argument("action", choices=["start", "stop", "status", "generate-config"])
     s.set_defaults(func=cmd_router)
 
+    s = sub.add_parser("gateway", help="the mining gateway: clients mine to pay this epoch's payees (G1)")
+    s.add_argument("action", choices=["start", "stop", "status", "problems"])
+    s.add_argument("--json", action="store_true", help="status: everything, as JSON")
+    s.set_defaults(func=cmd_gateway)
+
+    s = sub.add_parser("leases", help="the lease service: checks clients' access leases, shares claims (G2)")
+    s.add_argument("action", choices=["start", "stop", "status", "check", "enforce"])
+    s.add_argument("file", nargs="?", help="check: a lease.json to check as a client's router would; enforce: on|off (G3)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_leases)
+
     args = ap.parse_args()
     try:
         args.func(SnodeController(), args)
-    except (LlarpError, WalletError, LedgerError) as e:
+    except (LlarpError, WalletError, LedgerError, GatewayError, LeaseError) as e:
         print(f"xmr-snodectl: {e}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:

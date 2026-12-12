@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Build llarpd with the XMR-LLARP snode-ledger whitelist patch (milestone M6).
+# Build llarpd with the XMR-LLARP patches: the snode-ledger whitelist (M6) and access
+# lease checks (G3).
 #
 # It never touches your llarp checkout: it clones it (read-only) into ./work, checks out
 # the commit the network runs, fetches the pinned submodules, applies patches/*.patch and
-# builds. The result is ./bin/llarpd. Only the whitelist policy differs from upstream, so
-# it speaks the same protocol as other llarpd 0.11.1-9540db2e7 nodes.
+# builds. The result is ./bin/llarpd. It speaks the same protocol as other llarpd
+# 0.11.1-9540db2e7 nodes; the lease messages only pass between lease clients and patched
+# relays, and the lease-free marker looks like the usual random padding to anyone else.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -19,6 +21,7 @@ cd "$work/src"
 git fetch --quiet "$LLARP_SRC" || true
 git checkout --quiet --force "$COMMIT"
 git reset --quiet --hard "$COMMIT"
+git clean --quiet -fd   # files earlier patches added (this is the scratch clone in ./work)
 git submodule update --init --recursive --quiet
 for p in "$here"/patches/*.patch; do
   git apply "$p"

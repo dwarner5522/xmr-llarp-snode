@@ -2,9 +2,12 @@
 shared by the GUI and xmr-snodectl."""
 
 import subprocess
+from pathlib import Path
 
 from . import llarp_core
 from .daemon import check, daemon_rpc, trusted
+from .gateway import Gateway
+from .leases import LeaseService
 from .ledger import Ledger, LedgerError
 from .settings import Settings
 from .wallet import Wallet, WalletError
@@ -16,6 +19,8 @@ class SnodeController:
         self.router = llarp_core.Controller()
         self.wallet = Wallet(self.settings)
         self.ledger = Ledger(self.settings, self.wallet)
+        self.gateway = Gateway(self.settings, self.router_key())
+        self.leases = LeaseService(self.settings, self.router_key())
 
     def router_key(self):
         """The snode's identity key (llarpd creates it on first start)."""
@@ -65,6 +70,48 @@ class SnodeController:
         self.router.set_setting("llarpd", self.settings["llarpd_patched"])
         return version
 
+    # ---- G3: the router checks clients' access leases
+
+    LEASE_FILE = "61-xmr-leases.ini"
+
+    def lease_enforce_file(self):
+        return self.router.data_dir() / "conf.d" / self.LEASE_FILE
+
+    def leases_enforced(self):
+        return self.lease_enforce_file().exists()
+
+    def set_lease_enforcement(self, on):
+        """Make the router (patched llarpd) require an access lease for a client's paths,
+        except paths straight to a mining gateway, or stop.
+
+        Needs ledger enforcement (its whitelist names the gateways), a patched llarpd with
+        the lease patch, and the lease service running: the router asks it about every
+        lease, and refuses leases while it's down."""
+        f = self.lease_enforce_file()
+        if not on:
+            f.unlink(missing_ok=True)
+            return None
+        if not self.ledger_enforced():
+            raise LedgerError("turn on ledger enforcement first (xmr-snodectl ledger enforce on)")
+        version = self.patched_llarpd_version()
+        if not version or "lease-edge" not in self._llarpd_strings():
+            raise LedgerError(f"the patched llarpd has no lease checks: rebuild it (llarpd/build.sh)")
+        if not self.leases.pid():
+            raise LedgerError("start the lease service first (xmr-snodectl leases start)")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(
+            "# written by xmr-snodectl (leases enforce on): client paths need an access lease\n"
+            "[router]\n"
+            f"lease-service={self.settings['leases_listen']}\n"
+        )
+        return version
+
+    def _llarpd_strings(self):
+        try:
+            return Path(self.settings["llarpd_patched"]).read_bytes().decode("latin-1")
+        except OSError:
+            return ""
+
     def snode_pubkey(self):
         """The snode's ed25519 pubkey as hex, or None before llarpd has made its key."""
         try:
@@ -107,7 +154,8 @@ class SnodeController:
             "router": router,
             "daemon": self.daemon_status(),
             "wallet": wallet,
-            "ledger": {**self.ledger.status(self.snode_pubkey(), wallet.get("address")), "enforced": self.ledger_enforced()},
+            "ledger": {**self.ledger.status(self.snode_pubkey(), wallet.get("address")), "enforced": self.ledger_enforced(),
+                       "leases_enforced": self.leases_enforced()},
         }
 
 

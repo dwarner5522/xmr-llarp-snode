@@ -1,0 +1,171 @@
+diff --git a/llarp/config/config.cpp b/llarp/config/config.cpp
+index 2be533ad1..c6a9dc25c 100644
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -411,6 +411,25 @@ namespace llarp
+             "can be reached.",
+         });
+ 
++    conf.defineOption<std::string>(
++        "network",
++        "lease-gateway",
++        ClientOnly,
++        MultiValue,
++        [this](std::string value) {
++          if (value.empty())
++            return;
++          RouterID router;
++          if (not router.FromString(value))
++            throw std::invalid_argument{"bad lease-gateway value: " + value};
++          m_leaseGateways.insert(router);
++        },
++        Comment{
++            "XMR-LLARP: a mining gateway (.snode address); may be given more than once.",
++            "Without a current lease, only sessions to these build paths, so they aren't",
++            "crowded out by builds the edge would refuse. None given: any snode session.",
++        });
++
+     conf.defineOption<std::string>(
+         "network",
+         "keyfile",
+diff --git a/llarp/config/config.hpp b/llarp/config/config.hpp
+index 534b8a528..c4f9336ca 100644
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -124,6 +124,8 @@ namespace llarp
+     /// keeps current) and the edge relay it presents it to
+     std::optional<RouterID> m_leaseEdge;
+     fs::path m_leaseFile;
++    /// XMR-LLARP (G4): the mining gateways a lease-free client may reach (none: any)
++    std::set<RouterID> m_leaseGateways;
+     std::string m_ifname;
+     IPRange m_ifaddr;
+ 
+diff --git a/llarp/exit/session.cpp b/llarp/exit/session.cpp
+index 8cd1a4785..f9c315ba9 100644
+--- a/llarp/exit/session.cpp
++++ b/llarp/exit/session.cpp
+@@ -63,6 +63,14 @@ namespace llarp
+       m_SnodeBlacklist.insert(std::move(snode));
+     }
+ 
++    bool
++    BaseSession::LeaseFreeCapable() const
++    {
++      // XMR-LLARP (G4): only sessions to a mining gateway build without a lease; others
++      // would be refused at the edge and use up its build limit
++      return m_router->leaseGate and m_router->leaseGate->LeaseFreeTarget(m_ExitRouter);
++    }
++
+     std::optional<std::vector<RouterContact>>
+     BaseSession::GetHopsForBuild()
+     {
+diff --git a/llarp/exit/session.hpp b/llarp/exit/session.hpp
+index ca34d192d..db43b5630 100644
+--- a/llarp/exit/session.hpp
++++ b/llarp/exit/session.hpp
+@@ -81,10 +81,7 @@ namespace llarp
+       GetHopsForBuild() override;
+ 
+       bool
+-      LeaseFreeCapable() const override
+-      {
+-        return true;
+-      }
++      LeaseFreeCapable() const override;
+ 
+       bool
+       ShouldBuildMore(llarp_time_t now) const override;
+diff --git a/llarp/router/lease_gate.cpp b/llarp/router/lease_gate.cpp
+index 92071aca2..fcccf660a 100644
+--- a/llarp/router/lease_gate.cpp
++++ b/llarp/router/lease_gate.cpp
+@@ -239,11 +239,13 @@ namespace llarp
+   }
+ 
+   std::unique_ptr<LeaseGateImpl>
+-  LeaseGateImpl::Client(AbstractRouter* r, RouterID edge, fs::path leaseFile)
++  LeaseGateImpl::Client(
++      AbstractRouter* r, RouterID edge, fs::path leaseFile, std::unordered_set<RouterID> gateways)
+   {
+     std::unique_ptr<LeaseGateImpl> g{new LeaseGateImpl{r}};
+     g->m_Edge = edge;
+     g->m_LeaseFile = std::move(leaseFile);
++    g->m_Gateways = std::move(gateways);  // the client's lease-free targets (G4)
+     log::info(
+         logcat,
+         "Access leases: presenting {} to edge {}; every path starts there",
+@@ -533,6 +535,12 @@ namespace llarp
+     return not m_IsRelay and m_AcceptedExpiry > NowSec();
+   }
+ 
++  bool
++  LeaseGateImpl::LeaseFreeTarget(const RouterID& snode) const
++  {
++    return not m_IsRelay and (m_Gateways.empty() or m_Gateways.count(snode) > 0);
++  }
++
+   void
+   LeaseGateImpl::ClientTick()
+   {
+diff --git a/llarp/router/lease_gate.hpp b/llarp/router/lease_gate.hpp
+index 454ff2df9..173e2f12f 100644
+--- a/llarp/router/lease_gate.hpp
++++ b/llarp/router/lease_gate.hpp
+@@ -75,6 +75,11 @@ namespace llarp
+     virtual bool
+     HaveLease() const = 0;
+ 
++    /// may a session to this snode build paths without a lease? (G4: the gateways named
++    /// in lease-gateway, or any snode if none are named)
++    virtual bool
++    LeaseFreeTarget(const RouterID& snode) const = 0;
++
+     /// the edge's answer ('K')
+     virtual void
+     OnLeaseReply(
+diff --git a/llarp/router/lease_gate_impl.hpp b/llarp/router/lease_gate_impl.hpp
+index 24033018d..c5dc3cd32 100644
+--- a/llarp/router/lease_gate_impl.hpp
++++ b/llarp/router/lease_gate_impl.hpp
+@@ -27,7 +27,11 @@ namespace llarp
+ 
+     /// a client that presents the lease in leaseFile to edge
+     static std::unique_ptr<LeaseGateImpl>
+-    Client(AbstractRouter* r, RouterID edge, fs::path leaseFile);
++    Client(
++        AbstractRouter* r,
++        RouterID edge,
++        fs::path leaseFile,
++        std::unordered_set<RouterID> gateways = {});
+ 
+     /// the ledger's mining gateways (from the ledger whitelist's 'gateway' lines)
+     void
+@@ -58,6 +62,9 @@ namespace llarp
+     bool
+     HaveLease() const override;
+ 
++    bool
++    LeaseFreeTarget(const RouterID& snode) const override;
++
+     void
+     OnLeaseReply(
+         const RouterID& edge,
+diff --git a/llarp/router/router.cpp b/llarp/router/router.cpp
+index 897a079b3..57c0a6e1f 100644
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -274,8 +274,11 @@ namespace llarp
+     {
+       if (conf.network.m_leaseFile.empty())
+         throw std::runtime_error{"[network]:lease-edge needs [network]:lease-file"};
+-      m_leaseGateImpl =
+-          LeaseGateImpl::Client(this, *conf.network.m_leaseEdge, conf.network.m_leaseFile);
++      m_leaseGateImpl = LeaseGateImpl::Client(
++          this,
++          *conf.network.m_leaseEdge,
++          conf.network.m_leaseFile,
++          {conf.network.m_leaseGateways.begin(), conf.network.m_leaseGateways.end()});
+     }
+     leaseGate = m_leaseGateImpl.get();
+ 

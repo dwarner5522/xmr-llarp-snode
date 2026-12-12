@@ -7,7 +7,7 @@ One program for running an LLARP **service node (snode)** with a **built-in Mone
 
 Front ends: a **Linux desktop GUI** (`xmr_snode_gui.py`) and a **CLI** (`xmr-snodectl`), over one shared controller. An Umbrel app comes later (milestone W4).
 
-Design background: [`../STRATEGY.md`](../STRATEGY.md). This program is the first building block. It gives every snode a wallet that can receive payouts and produce the Monero proofs STRATEGY.md relies on (reserve proofs, transaction proofs).
+Design background: `STRATEGY.md` (the project's design documents, `STRATEGY.md` and `SNODE_WALLET_PLAN.md`, are kept outside this repo). This program is the first building block. It gives every snode a wallet that can receive payouts and produce the Monero proofs STRATEGY.md relies on (reserve proofs, transaction proofs).
 
 > **Status:** milestone W1 done (router + wallet, desktop GUI + CLI). **Stagenet by default.** Not reviewed for mainnet funds.
 
@@ -48,7 +48,10 @@ Design background: [`../STRATEGY.md`](../STRATEGY.md). This program is the first
 | `xmrsnode/wallet.py` | Runs `monero-wallet-rpc` detached, plus the wallet operations and XMR amount handling |
 | `xmrsnode/settings.py` | Settings in `~/.config/xmr-llarp-snode/settings.json` |
 | `xmrsnode/core.py` | `SnodeController`: one status view across router, node and wallet |
-| `ledgerd/` | `llarp-ledgerd`, the snode ledger in Go (CometBFT). Milestone M1 of [`../SNODE_WALLET_PLAN.md`](../SNODE_WALLET_PLAN.md); see [`ledgerd/README.md`](ledgerd/README.md) |
+| `ledgerd/` | `llarp-ledgerd`, the snode ledger in Go (CometBFT). Milestone M1 of `SNODE_WALLET_PLAN.md`; see [`ledgerd/README.md`](ledgerd/README.md) |
+| `p2pool/`, `xmrsnode/gateway.py`, `xmrsnode/stratum.py` | The mining gateway (milestone G1): patched P2Pool and the stratum proxy that pays this epoch's payees; see [`p2pool/README.md`](p2pool/README.md) |
+| `xmrsnode/blindrsa.py`, `xmrsnode/leases.py`, `xmrsnode/leaseclient.py`, `ledgerd/leases/` | Access leases (milestone G2): partially blind RSA, the lease service and gossip, and the client's lease relay |
+| `llarpd/` | The patched llarpd: the ledger whitelist (M6) and access-lease checks (G3); see [`llarpd/README.md`](llarpd/README.md). `tests/e2e/g3_network.py` tests G3 on a private network in a namespace |
 
 ### Ports and files
 
@@ -78,7 +81,7 @@ Under `~/.config/xmr-llarp-snode/`:
 5. **Sending is two-step.** The transaction is built and signed without being relayed (`do_not_relay`), and the amount, fee and total are shown before `relay_tx`. Addresses for another network are refused before anything is built.
 6. **Amounts use exact decimals.** XMR is parsed with `Decimal` to piconero. More than 12 decimals, values ≤ 0 and values ≥ 2⁶⁴ are refused, never rounded.
 7. **The router can run beside LLARP Control but not alongside it.** Both would start an `llarpd` on the same ports, and so would `xbt-llarp-snode`. Run only one router per machine.
-8. **Payout and stake model: decided 2026-11-29.** There's no treasury, and staking uses reserve proofs (soft staking), with registration through an Oxen-style desktop wallet. See [`../SNODE_WALLET_PLAN.md`](../SNODE_WALLET_PLAN.md). It replaces the multisig treasury in STRATEGY.md Section 9.
+8. **Payout and stake model: decided 2026-11-29.** There's no treasury, and staking uses reserve proofs (soft staking), with registration through an Oxen-style desktop wallet. See `SNODE_WALLET_PLAN.md`. It replaces the multisig treasury in STRATEGY.md Section 9.
 
 ---
 
@@ -90,8 +93,8 @@ Under `~/.config/xmr-llarp-snode/`:
 | W2 | Proofs a ledger needs: `get_reserve_proof`/`check_reserve_proof` (soft staking, STRATEGY.md Section 4), `get_tx_proof`/`check_tx_proof` (payment proofs), shown in GUI and CLI | next |
 | W3 | Download and verify Monero CLI releases ourselves (hashes.txt signed by binaryFate), instead of relying on the GUI bundle | |
 | W4 | Umbrel app: router + ledger node (no wallet: the snode is registered through the XMR LLARP Wallet), connected to the Umbrel's Monero node app; web page on a new port (2122) | Built as M5 in [`umbrel/`](umbrel/README.md); not yet on the Umbrel |
-| W5 | Snode ledger and registration (**M1, M2, M4, M6 and M7 done**): milestones M1, M2 and M4 to M8 in [`../SNODE_WALLET_PLAN.md`](../SNODE_WALLET_PLAN.md). The Electron wallet fork (E1 to E3) is a separate project, `../xmr-llarp-wallet`. | next, after W2 |
-| W5b | Mining gateway for client access (P2Pool + stratum proxy + rolling access leases, valid at any snode): milestones G1–G3 in [`../SNODE_WALLET_PLAN.md`](../SNODE_WALLET_PLAN.md) Section 5. **A snode with a gateway needs its own full `monerod` with ZMQ**; a remote node only works for snodes without one. | after M7 |
+| W5 | Snode ledger and registration (**M1, M2, M4, M6 and M7 done**): milestones M1, M2 and M4 to M8 in `SNODE_WALLET_PLAN.md`. The Electron wallet fork (E1 to E3) is a separate project, `../xmr-llarp-wallet`. | next, after W2 |
+| W5b | Mining gateway for client access (P2Pool + stratum proxy + rolling access leases, valid at any snode): milestones G1–G3 in `SNODE_WALLET_PLAN.md` Section 5. **A snode with a gateway needs its own full `monerod` with ZMQ**; a remote node only works for snodes without one. | after M7 |
 | W6 | Optional: route the wallet's node traffic over LLARP or Tor (`daemon_proxy` already passes `--proxy`) | |
 | W7 | Mainnet, after review | |
 
@@ -99,6 +102,6 @@ Under `~/.config/xmr-llarp-snode/`:
 
 ## 5. Open questions
 
-1. ~~**Payout model for Monero**~~ Decided: no treasury, with reserve-proof staking ([`../SNODE_WALLET_PLAN.md`](../SNODE_WALLET_PLAN.md)).
+1. ~~**Payout model for Monero**~~ Decided: no treasury, with reserve-proof staking (`SNODE_WALLET_PLAN.md`).
 2. **Umbrel node:** use the Umbrel's existing Monero app over the LAN (trusted). Which app is it, and does it expose its RPC to other apps?
 3. **Wallet password on a headless VPS:** is the 0600 "remember" file acceptable, or should the CLI support a systemd credential or a prompt at boot?

@@ -51,6 +51,7 @@ var commands = map[string]func([]string) error{
 	"contribute": contribute, "withdraw": withdraw, "deregister": deregister, "stake-spent": stakeSpent, "query": query,
 	"pay": pay, "prove-payment": provePayment,
 	"validator-key": validatorKey,
+	"lease-config":  leaseConfig, "leases-serve": leasesServe,
 }
 
 func main() {
@@ -64,7 +65,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: llarp-ledgerd serve|pubkey|validator-key|prepare-registration|register|contribute|withdraw|deregister|stake-spent|pay|prove-payment|query [flags]")
+	fmt.Fprintln(os.Stderr, "usage: llarp-ledgerd serve|pubkey|validator-key|prepare-registration|register|contribute|withdraw|deregister|stake-spent|pay|prove-payment|query|lease-config|leases-serve [flags]")
 	os.Exit(2)
 }
 
@@ -588,7 +589,7 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func query(args []string) error {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
-	path := fs.String("path", "/snodes", "query path: /snodes, /snode/<pubkey>, /payees, /schedule, /payments, /rewards/<address>, /validators, /params, /state, /keyimage/<hex>")
+	path := fs.String("path", "/snodes", "query path: /snodes, /snode/<pubkey>, /payees, /schedule, /payments, /rewards/<address>, /validators, /params, /state, /keyimage/<hex>, /leases")
 	rpc := fs.String("rpc", defaultRPC, "CometBFT RPC")
 	fs.Parse(args)
 	value, err := abciQuery(*rpc, *path)

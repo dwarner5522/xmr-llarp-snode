@@ -1,0 +1,1523 @@
+diff --git a/llarp/CMakeLists.txt b/llarp/CMakeLists.txt
+index dfd1ff4ab..e015f9068 100644
+--- a/llarp/CMakeLists.txt
++++ b/llarp/CMakeLists.txt
+@@ -170,6 +170,7 @@ add_library(lokinet-dht
+   dht/messages/gotrouter.cpp
+   dht/messages/pubintro.cpp
+   dht/messages/findname.cpp
++  dht/messages/lease.cpp
+   dht/messages/gotname.cpp
+   dht/publishservicejob.cpp
+   dht/recursiverouterlookup.cpp
+@@ -240,6 +241,7 @@ add_library(lokinet-context
+   router/rc_gossiper.cpp
+   router/router.cpp
+   router/route_poker.cpp
++  router/lease_gate.cpp
+ )
+ 
+ # lokinet-layer-routing holds logic related to the routing layer
+diff --git a/llarp/config/config.cpp b/llarp/config/config.cpp
+index 5ad9cf9d2..2be533ad1 100644
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -260,6 +260,17 @@ namespace llarp
+             "Leave it unset until the ledger has active snodes.",
+         });
+ 
++    conf.defineOption<std::string>(
++        "router",
++        "lease-service",
++        RelayOnly,
++        AssignmentAcceptor(m_leaseService),
++        Comment{
++            "XMR-LLARP: this snode's lease service (llarp-ledgerd leases-serve), host:port.",
++            "When set, a client's paths through this relay need a current access lease,",
++            "or must go straight to a mining gateway (listed as 'gateway' in ledger-whitelist).",
++        });
++
+     conf.defineOption<std::string>(
+         "router",
+         "contact-file",
+@@ -372,6 +383,34 @@ namespace llarp
+             "",
+             "env-var: LLARP_STRICT_CONNECT"});
+ 
++    conf.defineOption<std::string>(
++        "network",
++        "lease-edge",
++        ClientOnly,
++        [this](std::string value) {
++          if (value.empty())
++            return;
++          RouterID router;
++          if (not router.FromString(value))
++            throw std::invalid_argument{"bad lease-edge value: " + value};
++          m_leaseEdge = router;
++        },
++        Comment{
++            "XMR-LLARP: the relay this client presents its access lease to (its .snode",
++            "address). Every path starts there. Needs lease-file.",
++        });
++
++    conf.defineOption<std::string>(
++        "network",
++        "lease-file",
++        ClientOnly,
++        [this](std::string value) { m_leaseFile = value; },
++        Comment{
++            "XMR-LLARP: the access lease to present (lease.json, kept current by the lease",
++            "relay while the miner hashes). Without a current lease only mining gateways",
++            "can be reached.",
++        });
++
+     conf.defineOption<std::string>(
+         "network",
+         "keyfile",
+diff --git a/llarp/config/config.hpp b/llarp/config/config.hpp
+index 064145ebc..534b8a528 100644
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -74,6 +74,10 @@ namespace llarp
+     /// set on a relay, only those relays are used (llarpd's service node whitelist).
+     std::string m_ledgerWhitelistFile;
+ 
++    /// XMR-LLARP (G3): the snode's lease service (host:port); when set, client paths need
++    /// an access lease or must end at a mining gateway
++    std::string m_leaseService;
++
+     /// deprecated
+     std::optional<net::ipaddr_t> PublicIP;
+     /// deprecated
+@@ -116,6 +120,10 @@ namespace llarp
+     std::optional<bool> m_enableProfiling;
+     bool m_saveProfiles;
+     std::set<RouterID> m_strictConnect;
++    /// XMR-LLARP (G3): the access lease this client presents (a file the lease relay
++    /// keeps current) and the edge relay it presents it to
++    std::optional<RouterID> m_leaseEdge;
++    fs::path m_leaseFile;
+     std::string m_ifname;
+     IPRange m_ifaddr;
+ 
+diff --git a/llarp/dht/message.cpp b/llarp/dht/message.cpp
+index de81eb676..383b00885 100644
+--- a/llarp/dht/message.cpp
++++ b/llarp/dht/message.cpp
+@@ -10,6 +10,7 @@
+ #include <llarp/dht/messages/pubintro.hpp>
+ #include <llarp/dht/messages/findname.hpp>
+ #include <llarp/dht/messages/gotname.hpp>
++#include <llarp/dht/messages/lease.hpp>
+ 
+ namespace llarp
+ {
+@@ -78,6 +79,17 @@ namespace llarp
+                 msg = std::make_unique<GotIntroMessage>(From);
+                 break;
+               }
++            // XMR-LLARP (G3): access leases, only straight over a link
++            case 'L':
++              if (relayed)
++                return false;
++              msg = std::make_unique<LeaseMessage>(From);
++              break;
++            case 'K':
++              if (relayed)
++                return false;
++              msg = std::make_unique<LeaseReplyMessage>(From);
++              break;
+             default:
+               llarp::LogWarn("unknown dht message type: ", (char)*strbuf.base);
+               // bad msg type
+diff --git a/llarp/dht/messages/lease.cpp b/llarp/dht/messages/lease.cpp
+new file mode 100644
+index 000000000..95a974590
+--- /dev/null
++++ b/llarp/dht/messages/lease.cpp
+@@ -0,0 +1,93 @@
++#include "lease.hpp"
++
++#include <oxenc/bt_serialize.h>
++#include <llarp/dht/context.hpp>
++#include <llarp/router/abstractrouter.hpp>
++#include <llarp/router/lease_gate.hpp>
++
++namespace llarp::dht
++{
++  namespace
++  {
++    constexpr size_t MaxLeaseField = 600;  // a 4096-bit signature is 512 bytes
++
++    bool
++    ReadString(llarp_buffer_t* val, std::string& out)
++    {
++      llarp_buffer_t s;
++      if (not bencode_read_string(val, &s) or s.sz > MaxLeaseField)
++        return false;
++      out.assign(reinterpret_cast<const char*>(s.base), s.sz);
++      return true;
++    }
++  }  // namespace
++
++  bool
++  LeaseMessage::BEncode(llarp_buffer_t* buf) const
++  {
++    const auto data = oxenc::bt_serialize(oxenc::bt_dict{
++        {"A", "L"sv},
++        {"E", expiry},
++        {"G", std::string_view{reinterpret_cast<const char*>(gateway.data()), gateway.size()}},
++        {"M", msg},
++        {"S", sig}});
++    return buf->write(data.begin(), data.end());
++  }
++
++  bool
++  LeaseMessage::DecodeKey(const llarp_buffer_t& key, llarp_buffer_t* val)
++  {
++    if (key.startswith("E"))
++      return bencode_read_integer(val, &expiry);
++    if (key.startswith("G"))
++      return gateway.BDecode(val);
++    if (key.startswith("M"))
++      return ReadString(val, msg);
++    if (key.startswith("S"))
++      return ReadString(val, sig);
++    return bencode_discard(val);
++  }
++
++  bool
++  LeaseMessage::HandleMessage(struct llarp_dht_context* dht, std::vector<Ptr_t>&) const
++  {
++    auto r = dht->impl->GetRouter();
++    // only straight over a link, from the client itself
++    if (not pathID.IsZero() or not r->IsServiceNode() or r->leaseGate == nullptr)
++      return false;
++    r->leaseGate->PresentLease(RouterID{From.data()}, LeaseGate::Lease{gateway, expiry, msg, sig});
++    return true;
++  }
++
++  bool
++  LeaseReplyMessage::BEncode(llarp_buffer_t* buf) const
++  {
++    const auto data = oxenc::bt_serialize(oxenc::bt_dict{
++        {"A", "K"sv}, {"E", expiry}, {"M", msg}, {"O", ok}, {"R", reason}});
++    return buf->write(data.begin(), data.end());
++  }
++
++  bool
++  LeaseReplyMessage::DecodeKey(const llarp_buffer_t& key, llarp_buffer_t* val)
++  {
++    if (key.startswith("E"))
++      return bencode_read_integer(val, &expiry);
++    if (key.startswith("M"))
++      return ReadString(val, msg);
++    if (key.startswith("O"))
++      return bencode_read_integer(val, &ok);
++    if (key.startswith("R"))
++      return ReadString(val, reason);
++    return bencode_discard(val);
++  }
++
++  bool
++  LeaseReplyMessage::HandleMessage(struct llarp_dht_context* dht, std::vector<Ptr_t>&) const
++  {
++    auto r = dht->impl->GetRouter();
++    if (not pathID.IsZero() or r->IsServiceNode() or r->leaseGate == nullptr)
++      return false;
++    r->leaseGate->OnLeaseReply(RouterID{From.data()}, ok != 0, expiry, msg, reason);
++    return true;
++  }
++}  // namespace llarp::dht
+diff --git a/llarp/dht/messages/lease.hpp b/llarp/dht/messages/lease.hpp
+new file mode 100644
+index 000000000..207e9f7fd
+--- /dev/null
++++ b/llarp/dht/messages/lease.hpp
+@@ -0,0 +1,53 @@
++#pragma once
++
++// XMR-LLARP (G3): a client presents its access lease to its edge relay ('L') and the
++// edge answers ('K'). Both travel straight over the link (DHTImmediateMessage), never
++// along a path. See llarp/router/lease_gate.hpp.
++
++#include <llarp/dht/message.hpp>
++#include <llarp/router_id.hpp>
++
++#include <string>
++
++namespace llarp::dht
++{
++  struct LeaseMessage : public IMessage
++  {
++    explicit LeaseMessage(const Key_t& from) : IMessage(from)
++    {}
++
++    bool
++    BEncode(llarp_buffer_t* buf) const override;
++
++    bool
++    DecodeKey(const llarp_buffer_t& key, llarp_buffer_t* val) override;
++
++    bool
++    HandleMessage(struct llarp_dht_context* dht, std::vector<Ptr_t>& replies) const override;
++
++    RouterID gateway;
++    uint64_t expiry = 0;
++    std::string msg;
++    std::string sig;
++  };
++
++  struct LeaseReplyMessage : public IMessage
++  {
++    explicit LeaseReplyMessage(const Key_t& from) : IMessage(from)
++    {}
++
++    bool
++    BEncode(llarp_buffer_t* buf) const override;
++
++    bool
++    DecodeKey(const llarp_buffer_t& key, llarp_buffer_t* val) override;
++
++    bool
++    HandleMessage(struct llarp_dht_context* dht, std::vector<Ptr_t>& replies) const override;
++
++    uint64_t ok = 0;
++    uint64_t expiry = 0;
++    std::string msg;
++    std::string reason;
++  };
++}  // namespace llarp::dht
+diff --git a/llarp/exit/session.cpp b/llarp/exit/session.cpp
+index 64effd003..8cd1a4785 100644
+--- a/llarp/exit/session.cpp
++++ b/llarp/exit/session.cpp
+@@ -6,6 +6,7 @@
+ #include <llarp/path/path_context.hpp>
+ #include <llarp/path/path.hpp>
+ #include <llarp/router/abstractrouter.hpp>
++#include <llarp/router/lease_gate.hpp>
+ #include <llarp/util/meta/memfn.hpp>
+ #include <utility>
+ 
+@@ -65,6 +66,22 @@ namespace llarp
+     std::optional<std::vector<RouterContact>>
+     BaseSession::GetHopsForBuild()
+     {
++      // XMR-LLARP (G3): a lease holder's session starts at its edge. Without a current
++      // lease it goes straight there from the edge (only a gateway accepts that).
++      if (const auto edge = m_router->leaseGate ? m_router->leaseGate->LeaseEdge() : std::nullopt)
++      {
++        if (numHops == 1 or not m_router->leaseGate->HaveLease())
++        {
++          const auto first = m_router->nodedb()->Get(*edge);
++          const auto last = m_router->nodedb()->Get(m_ExitRouter);
++          if (not first or not last)
++            return std::nullopt;
++          if (*edge == m_ExitRouter)
++            return std::vector<RouterContact>{*last};
++          return std::vector<RouterContact>{*first, *last};
++        }
++        return GetHopsAlignedToForBuild(m_ExitRouter);
++      }
+       if (numHops == 1)
+       {
+         if (auto maybe = m_router->nodedb()->Get(m_ExitRouter))
+@@ -305,7 +322,13 @@ namespace llarp
+             });
+         }
+         else if (UrgentBuild(now))
+-          BuildOneAlignedTo(m_ExitRouter);
++        {
++          // XMR-LLARP (G3): a lease holder's hops come from GetHopsForBuild
++          if (m_router->leaseGate and m_router->leaseGate->LeaseEdge())
++            BuildOne();
++          else
++            BuildOneAlignedTo(m_ExitRouter);
++        }
+       }
+       return true;
+     }
+diff --git a/llarp/exit/session.hpp b/llarp/exit/session.hpp
+index b83320ce7..ca34d192d 100644
+--- a/llarp/exit/session.hpp
++++ b/llarp/exit/session.hpp
+@@ -80,6 +80,12 @@ namespace llarp
+       std::optional<std::vector<RouterContact>>
+       GetHopsForBuild() override;
+ 
++      bool
++      LeaseFreeCapable() const override
++      {
++        return true;
++      }
++
+       bool
+       ShouldBuildMore(llarp_time_t now) const override;
+ 
+diff --git a/llarp/messages/relay_commit.cpp b/llarp/messages/relay_commit.cpp
+index b9c775329..14679cb99 100644
+--- a/llarp/messages/relay_commit.cpp
++++ b/llarp/messages/relay_commit.cpp
+@@ -7,6 +7,7 @@
+ #include <llarp/path/path_context.hpp>
+ #include <llarp/path/transit_hop.hpp>
+ #include <llarp/router/abstractrouter.hpp>
++#include <llarp/router/lease_gate.hpp>
+ #include <llarp/router/i_outbound_message_handler.hpp>
+ #include <llarp/routing/path_confirm_message.hpp>
+ #include <llarp/util/bencode.hpp>
+@@ -285,6 +286,20 @@ namespace llarp
+         self->hop = nullptr;
+         return;
+       }
++      // XMR-LLARP (G3): a client's path goes on only with a current lease, or to a gateway
++      if (auto gate = self->context->Router()->leaseGate;
++          gate and not gate->AllowForward(self->hop, self->fromAddr.has_value(), self->frames))
++      {
++        OnForwardLRCMResult(
++            self->context->Router(),
++            self->hop,
++            self->hop->info.rxID,
++            self->hop->info.downstream,
++            self->hop->pathKey,
++            SendStatus::InvalidRouter);
++        self->hop = nullptr;
++        return;
++      }
+       // persist sessions to upstream and downstream routers until the commit
+       // ends
+       self->context->Router()->PersistSessionUntil(
+@@ -321,6 +336,12 @@ namespace llarp
+       {
+         status = LR_StatusRecord::FAIL_DUPLICATE_HOP;
+       }
++      else if (auto gate = self->context->Router()->leaseGate;
++               gate and not gate->AllowTerminal(self->hop, self->fromAddr.has_value()))
++      {
++        // XMR-LLARP (G3): no lease, and this snode isn't a gateway
++        status = LR_StatusRecord::FAIL_DEST_INVALID;
++      }
+       else
+       {
+         // persist session to downstream until path expiration
+@@ -403,6 +424,11 @@ namespace llarp
+       // TODO: check if we really want to accept it
+       self->hop->started = now;
+ 
++      // XMR-LLARP (G3): an edge marks a lease-free client path in the frame it adds
++      // (frames[7]); at the gateway it's still frames[7], before our own shift
++      if (auto gate = self->context->Router()->leaseGate; gate and not self->fromAddr)
++        self->hop->leaseFree = gate->IsLeaseFreeMarker(self->frames[7], info.rxID);
++
+       size_t sz = self->frames[0].size();
+       // shift
+       std::array<EncryptedFrame, 8> frames;
+diff --git a/llarp/path/pathbuilder.cpp b/llarp/path/pathbuilder.cpp
+index 8fe491f4e..8de3d2811 100644
+--- a/llarp/path/pathbuilder.cpp
++++ b/llarp/path/pathbuilder.cpp
+@@ -8,6 +8,7 @@
+ #include <llarp/util/logging.hpp>
+ #include <llarp/profiling.hpp>
+ #include <llarp/router/abstractrouter.hpp>
++#include <llarp/router/lease_gate.hpp>
+ #include <llarp/router/i_rc_lookup_handler.hpp>
+ #include <llarp/util/buffer.hpp>
+ #include <llarp/tooling/path_event.hpp>
+@@ -224,6 +225,19 @@ namespace llarp
+     Builder::SelectFirstHop(const std::set<RouterID>& exclude) const
+     {
+       std::optional<RouterContact> found = std::nullopt;
++      // XMR-LLARP (G3): a lease holder starts every path at its edge, the one relay that
++      // has its lease (its profile is ignored: refused builds there are expected)
++      if (const auto edge = m_router->leaseGate ? m_router->leaseGate->LeaseEdge() : std::nullopt)
++      {
++        m_router->ForEachPeer(
++            [&](const ILinkSession* s, bool isOutbound) {
++              if (s && s->IsEstablished() && isOutbound && not found.has_value()
++                  && RouterID{s->GetRemoteRC().pubkey} == *edge && not exclude.count(*edge))
++                found = s->GetRemoteRC();
++            },
++            false);
++        return found;
++      }
+       m_router->ForEachPeer(
+           [&](const ILinkSession* s, bool isOutbound) {
+             if (s && s->IsEstablished() && isOutbound && not found.has_value())
+@@ -318,8 +332,15 @@ namespace llarp
+     void
+     Builder::BuildOne(PathRole roles)
+     {
++      // XMR-LLARP (G3): a lease holder without a current lease only builds paths
++      // straight to a gateway (exit::BaseSession's own GetHopsForBuild); others wait
++      if (const auto gate = m_router->leaseGate; gate and gate->LeaseEdge() and not gate->HaveLease()
++          and not LeaseFreeCapable())
++        return;
+       if (const auto maybe = GetHopsForBuild())
+         Build(*maybe, roles);
++      else if (const auto gate = m_router->leaseGate; gate and gate->LeaseEdge() and not gate->HaveLease())
++        log::debug(log_path, "{} did not build path: no hops without a lease", Name());
+       else
+         log::warning(log_path, "{} did not build path, no hops available.", Name());
+     }
+@@ -419,6 +440,11 @@ namespace llarp
+     {
+       if (IsStopped())
+         return;
++      // XMR-LLARP (G3): without a current lease the edge only passes paths that go
++      // straight to a gateway; don't build others (and get refused)
++      if (const auto gate = m_router->leaseGate; gate and gate->LeaseEdge() and not gate->HaveLease()
++          and (hops.size() > 2 or RouterID{hops[0].pubkey} != *gate->LeaseEdge()))
++        return;
+       lastBuild = Now();
+       const RouterID edge{hops[0].pubkey};
+       if (not m_router->pathBuildLimiter().Attempt(edge))
+diff --git a/llarp/path/pathbuilder.hpp b/llarp/path/pathbuilder.hpp
+index c1570837f..978ce8eb7 100644
+--- a/llarp/path/pathbuilder.hpp
++++ b/llarp/path/pathbuilder.hpp
+@@ -128,6 +128,13 @@ namespace llarp
+       virtual std::optional<std::vector<RouterContact>>
+       GetHopsForBuild() override;
+ 
++      /// XMR-LLARP (G3): can this builder make lease-free paths (edge, then a gateway)?
++      virtual bool
++      LeaseFreeCapable() const
++      {
++        return false;
++      }
++
+       void
+       ManualRebuild(size_t N, PathRole roles = ePathRoleAny);
+ 
+diff --git a/llarp/path/transit_hop.cpp b/llarp/path/transit_hop.cpp
+index 03d07afc0..64dcc5e75 100644
+--- a/llarp/path/transit_hop.cpp
++++ b/llarp/path/transit_hop.cpp
+@@ -326,7 +326,9 @@ namespace llarp::path
+   TransitHop::HandleObtainExitMessage(
+       const llarp::routing::ObtainExitMessage& msg, AbstractRouter* r)
+   {
+-    if (msg.Verify() && r->exitContext().ObtainNewExit(msg.I, info.rxID, msg.E != 0))
++    // XMR-LLARP (G3): a lease-free path may only reach this snode, not the internet
++    const bool allowed = not(leaseFree and msg.E != 0);
++    if (allowed && msg.Verify() && r->exitContext().ObtainNewExit(msg.I, info.rxID, msg.E != 0))
+     {
+       llarp::routing::GrantExitMessage grant;
+       grant.S = NextSeqNo();
+@@ -388,7 +390,8 @@ namespace llarp::path
+       const llarp::routing::UpdateExitMessage& msg, AbstractRouter* r)
+   {
+     auto ep = r->exitContext().FindEndpointForPath(msg.P);
+-    if (ep)
++    // XMR-LLARP (G3): an exit can't move onto a lease-free path
++    if (ep and not leaseFree)
+     {
+       if (!msg.Verify(ep->PubKey()))
+         return false;
+@@ -458,7 +461,8 @@ namespace llarp::path
+   {
+     auto path = r->pathContext().GetPathForTransfer(msg.P);
+     llarp::routing::DataDiscardMessage discarded{msg.P, msg.S};
+-    if (path == nullptr || msg.T.F != info.txID)
++    // XMR-LLARP (G3): a lease-free path can't reach hidden services
++    if (path == nullptr || msg.T.F != info.txID || leaseFree)
+     {
+       return SendRoutingMessage(discarded, r);
+     }
+diff --git a/llarp/path/transit_hop.hpp b/llarp/path/transit_hop.hpp
+index d86e40405..4327af821 100644
+--- a/llarp/path/transit_hop.hpp
++++ b/llarp/path/transit_hop.hpp
+@@ -117,6 +117,10 @@ namespace llarp
+ 
+       bool destroy = false;
+ 
++      /// XMR-LLARP (G3): a lease-free path that ends at this gateway: it may reach this
++      /// snode itself and nothing else (no hidden services, no exit to the internet)
++      bool leaseFree = false;
++
+       bool
+       operator<(const TransitHop& other) const
+       {
+diff --git a/llarp/router/abstractrouter.hpp b/llarp/router/abstractrouter.hpp
+index 067a71b19..7fa386667 100644
+--- a/llarp/router/abstractrouter.hpp
++++ b/llarp/router/abstractrouter.hpp
+@@ -43,6 +43,7 @@ namespace llarp
+   struct I_RCLookupHandler;
+   struct RoutePoker;
+   struct KeyManager;
++  struct LeaseGate;
+ 
+   namespace dns
+   {
+@@ -101,6 +102,10 @@ namespace llarp
+ 
+     virtual ~AbstractRouter() = default;
+ 
++    /// XMR-LLARP (G3): access leases, when configured (lease-service on a relay,
++    /// lease-file on a client); see lease_gate.hpp
++    LeaseGate* leaseGate = nullptr;
++
+     virtual bool
+     HandleRecvLinkMessageBuffer(ILinkSession* from, const llarp_buffer_t& msg) = 0;
+ 
+diff --git a/llarp/router/lease_gate.cpp b/llarp/router/lease_gate.cpp
+new file mode 100644
+index 000000000..92071aca2
+--- /dev/null
++++ b/llarp/router/lease_gate.cpp
+@@ -0,0 +1,611 @@
++// XMR-LLARP (milestone G3): access leases in llarpd. Overview in lease_gate.hpp.
++
++#include "lease_gate_impl.hpp"
++
++#include "abstractrouter.hpp"
++
++#include <llarp/crypto/crypto.hpp>
++#include <llarp/dht/context.hpp>
++#include <llarp/dht/messages/lease.hpp>
++#include <llarp/nodedb.hpp>
++#include <llarp/path/transit_hop.hpp>
++#include <llarp/util/logging.hpp>
++
++#include <oxenc/hex.h>
++
++#include <netdb.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstring>
++#include <ctime>
++#include <fstream>
++#include <sstream>
++
++namespace llarp
++{
++  namespace
++  {
++    auto logcat = log::Cat("lease");
++
++    // the edge's lease-free marker, encrypted to the gateway inside frames[7]
++    constexpr std::string_view Magic = "XMRLLARP-LFREE-1";  // 16 bytes
++    constexpr size_t MarkerLen = 16 + PATHIDSIZE;
++    constexpr uint64_t CheckInterval = 2;    // seconds between one client's checks
++    constexpr uint64_t ResendInterval = 30;  // client: re-present an accepted lease
++    constexpr uint64_t RetryInterval = 5;    // client: retry a lease not yet accepted
++    constexpr size_t MaxClients = 20000;
++
++    uint64_t
++    NowSec()
++    {
++      return static_cast<uint64_t>(std::time(nullptr));
++    }
++
++    std::string
++    Short(const RouterID& id)
++    {
++      return id.ToString().substr(0, 12);
++    }
++
++    // ---- minimal JSON, for the lease file and the lease service's answers (both ours)
++
++    std::optional<std::string>
++    JsonString(const std::string& j, const std::string& key)
++    {
++      auto at = j.find("\"" + key + "\"");
++      if (at == std::string::npos)
++        return std::nullopt;
++      at = j.find(':', at);
++      if (at == std::string::npos)
++        return std::nullopt;
++      at = j.find('"', at);
++      if (at == std::string::npos)
++        return std::nullopt;
++      std::string out;
++      for (size_t i = at + 1; i < j.size(); i++)
++      {
++        if (j[i] == '\\' and i + 1 < j.size())
++          out += j[++i];
++        else if (j[i] == '"')
++          return out;
++        else
++          out += j[i];
++      }
++      return std::nullopt;
++    }
++
++    std::optional<uint64_t>
++    JsonUint(const std::string& j, const std::string& key)
++    {
++      auto at = j.find("\"" + key + "\"");
++      if (at == std::string::npos)
++        return std::nullopt;
++      at = j.find(':', at);
++      if (at == std::string::npos)
++        return std::nullopt;
++      at = j.find_first_not_of(" \t\r\n", at + 1);
++      if (at == std::string::npos or not std::isdigit(static_cast<unsigned char>(j[at])))
++        return std::nullopt;
++      uint64_t v = 0;
++      while (at < j.size() and std::isdigit(static_cast<unsigned char>(j[at])))
++        v = v * 10 + (j[at++] - '0');
++      return v;
++    }
++
++    bool
++    JsonTrue(const std::string& j, const std::string& key)
++    {
++      auto at = j.find("\"" + key + "\"");
++      if (at == std::string::npos)
++        return false;
++      at = j.find(':', at);
++      return at != std::string::npos
++          and j.compare(j.find_first_not_of(" \t", at + 1), 4, "true") == 0;
++    }
++
++    std::string
++    LeaseJson(const LeaseGate::Lease& l)
++    {
++      return fmt::format(
++          R"({{"lease":{{"gateway":"{}","expiry":{},"msg":"{}","sig":"{}"}}}})",
++          oxenc::to_hex(l.gateway.begin(), l.gateway.end()),
++          l.expiry,
++          oxenc::to_hex(l.msg),
++          oxenc::to_hex(l.sig));
++    }
++
++    /// POST body to http://host:port/check; blocking (run off the logic thread)
++    std::optional<std::string>
++    HttpCheck(const std::string& host, uint16_t port, const std::string& body, std::string& err)
++    {
++      addrinfo hints{}, *res = nullptr;
++      hints.ai_family = AF_UNSPEC;
++      hints.ai_socktype = SOCK_STREAM;
++      if (int rc = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res); rc != 0)
++      {
++        err = gai_strerror(rc);
++        return std::nullopt;
++      }
++      int fd = -1;
++      for (auto* a = res; a; a = a->ai_next)
++      {
++        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
++        if (fd < 0)
++          continue;
++        timeval tv{3, 0};
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0)
++          break;
++        close(fd);
++        fd = -1;
++      }
++      freeaddrinfo(res);
++      if (fd < 0)
++      {
++        err = "can't connect to the lease service";
++        return std::nullopt;
++      }
++      const auto req = fmt::format(
++          "POST /check HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\n"
++          "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
++          host,
++          body.size(),
++          body);
++      for (size_t sent = 0; sent < req.size();)
++      {
++        auto n = send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
++        if (n <= 0)
++        {
++          close(fd);
++          err = "lease service: write failed";
++          return std::nullopt;
++        }
++        sent += n;
++      }
++      std::string resp;
++      char buf[4096];
++      while (resp.size() < 65536)
++      {
++        auto n = recv(fd, buf, sizeof(buf), 0);
++        if (n <= 0)
++          break;
++        resp.append(buf, n);
++      }
++      close(fd);
++      const auto split = resp.find("\r\n\r\n");
++      if (split == std::string::npos)
++      {
++        err = "lease service: no answer";
++        return std::nullopt;
++      }
++      return resp.substr(split + 4);
++    }
++
++    std::optional<LeaseGate::Lease>
++    ReadLeaseFile(const fs::path& file, std::string& err)
++    {
++      std::ifstream in{file.string()};
++      if (not in)
++      {
++        err = "can't read it";
++        return std::nullopt;
++      }
++      std::stringstream ss;
++      ss << in.rdbuf();
++      const auto j = ss.str();
++      const auto gw = JsonString(j, "gateway");
++      const auto msg = JsonString(j, "msg");
++      const auto sig = JsonString(j, "sig");
++      const auto expiry = JsonUint(j, "expiry");
++      if (not gw or not msg or not sig or not expiry or gw->size() != 64 or msg->size() != 128
++          or (sig->size() != 512 and sig->size() != 1024) or not oxenc::is_hex(*gw)
++          or not oxenc::is_hex(*msg) or not oxenc::is_hex(*sig))
++      {
++        err = "not a lease (gateway, expiry, msg, sig)";
++        return std::nullopt;
++      }
++      LeaseGate::Lease l;
++      const auto g = oxenc::from_hex(*gw);
++      std::copy(g.begin(), g.end(), l.gateway.begin());
++      l.expiry = *expiry;
++      l.msg = oxenc::from_hex(*msg);
++      l.sig = oxenc::from_hex(*sig);
++      return l;
++    }
++  }  // namespace
++
++  std::unique_ptr<LeaseGateImpl>
++  LeaseGateImpl::Relay(AbstractRouter* r, const std::string& service)
++  {
++    std::unique_ptr<LeaseGateImpl> g{new LeaseGateImpl{r}};
++    g->m_IsRelay = true;
++    const auto colon = service.rfind(':');
++    if (colon == std::string::npos or colon == 0)
++      throw std::invalid_argument{"[router]:lease-service must be host:port"};
++    g->m_ServiceHost = service.substr(0, colon);
++    const auto port = std::stoul(service.substr(colon + 1));
++    if (port == 0 or port > 65535)
++      throw std::invalid_argument{"[router]:lease-service port must be 1..65535"};
++    g->m_ServicePort = port;
++    log::info(
++        logcat,
++        "Access leases: client paths need a lease (checked by {}) or must end at a gateway",
++        service);
++    return g;
++  }
++
++  std::unique_ptr<LeaseGateImpl>
++  LeaseGateImpl::Client(AbstractRouter* r, RouterID edge, fs::path leaseFile)
++  {
++    std::unique_ptr<LeaseGateImpl> g{new LeaseGateImpl{r}};
++    g->m_Edge = edge;
++    g->m_LeaseFile = std::move(leaseFile);
++    log::info(
++        logcat,
++        "Access leases: presenting {} to edge {}; every path starts there",
++        g->m_LeaseFile.string(),
++        edge);
++    return g;
++  }
++
++  void
++  LeaseGateImpl::SetGateways(std::unordered_set<RouterID> gateways)
++  {
++    m_Gateways = std::move(gateways);
++    const bool self = m_Gateways.count(RouterID{m_Router->pubkey()}) > 0;
++    if (self != m_SelfGateway.load())
++      log::info(logcat, "This snode {} a mining gateway", self ? "is" : "is no longer");
++    m_SelfGateway = self;
++    log::info(logcat, "{} mining gateways on the ledger", m_Gateways.size());
++  }
++
++  // ---------------------------------------------------------------- relay side
++
++  bool
++  LeaseGateImpl::Leased(const RouterID& client) const
++  {
++    auto itr = m_Clients.find(client);
++    return itr != m_Clients.end() and itr->second.expiry > NowSec();
++  }
++
++  void
++  LeaseGateImpl::Bind(const std::shared_ptr<path::TransitHop>& hop)
++  {
++    m_Clients[hop->info.downstream].hops.emplace_back(hop);
++  }
++
++  bool
++  LeaseGateImpl::AllowTerminal(const std::shared_ptr<path::TransitHop>& hop, bool fromClient)
++  {
++    if (not m_IsRelay or not fromClient)
++      return true;  // a relay's path: the edge has checked it (and marked it if lease-free)
++    const RouterID client{hop->info.downstream};
++    if (Leased(client))
++    {
++      Bind(hop);
++      return true;
++    }
++    if (m_SelfGateway)
++    {
++      hop->leaseFree = true;  // a client straight to this gateway, without a lease
++      return true;
++    }
++    log::debug(logcat, "refused a 1-hop path from {}: no lease", Short(client));
++    return false;
++  }
++
++  bool
++  LeaseGateImpl::AllowForward(
++      const std::shared_ptr<path::TransitHop>& hop,
++      bool fromClient,
++      std::array<EncryptedFrame, 8>& frames)
++  {
++    if (not m_IsRelay)
++      return true;
++    if (not fromClient)
++    {
++      if (hop->leaseFree)
++      {
++        log::info(logcat, "refused to extend a lease-free path past this gateway");
++        return false;
++      }
++      return true;
++    }
++    const RouterID client{hop->info.downstream};
++    if (Leased(client))
++    {
++      Bind(hop);
++      return true;
++    }
++    if (m_Gateways.count(hop->info.upstream))
++    {
++      if (WriteMarker(frames[7], hop->info.upstream, hop->info.txID))
++        return true;
++      log::warning(logcat, "can't mark a lease-free path for gateway {}", Short(hop->info.upstream));
++      return false;
++    }
++    log::info(
++        logcat,
++        "refused a path from {} to {}: no lease, and it isn't a gateway",
++        Short(client),
++        Short(hop->info.upstream));
++    return false;
++  }
++
++  bool
++  LeaseGateImpl::WriteMarker(
++      EncryptedFrame& frame, const RouterID& gateway, const PathID_t& txID) const
++  {
++    const auto rc = m_Router->nodedb()->Get(gateway);
++    if (not rc)
++      return false;
++    auto crypto = CryptoManager::instance();
++    EncryptedFrame f{frame.size() - EncryptedFrameOverheadSize};
++    byte_t* body = f.data() + EncryptedFrameOverheadSize;
++    crypto->randbytes(body, f.size() - EncryptedFrameOverheadSize);
++    std::memcpy(body, Magic.data(), Magic.size());
++    std::memcpy(body + Magic.size(), txID.data(), PATHIDSIZE);
++    SecretKey ephemeral;
++    crypto->encryption_keygen(ephemeral);
++    if (not f.EncryptInPlace(ephemeral, rc->enckey))
++      return false;
++    frame = f;
++    return true;
++  }
++
++  bool
++  LeaseGateImpl::IsLeaseFreeMarker(const EncryptedFrame& frame, const PathID_t& rxID) const
++  {
++    // EncryptedFrame::DecryptInPlace without its error logs: on every other path this
++    // frame is a previous hop's random junk
++    if (not m_SelfGateway or frame.size() < EncryptedFrameOverheadSize + MarkerLen)
++      return false;
++    EncryptedFrame f = frame;
++    auto crypto = CryptoManager::instance();
++    byte_t* noncePtr = f.data() + SHORTHASHSIZE;
++    KeyExchangeNonce knonce{};
++    std::copy_n(noncePtr, knonce.size(), knonce.begin());
++    const PubKey other{noncePtr + TUNNONCESIZE};
++    SharedSecret shared{};
++    if (not crypto->dh_server(shared, other, m_Router->encryption(), knonce))
++      return false;
++    llarp_buffer_t buf;
++    buf.base = noncePtr;
++    buf.cur = buf.base;
++    buf.sz = f.size() - SHORTHASHSIZE;
++    ShortHash digest;
++    if (not crypto->hmac(digest.data(), buf, shared)
++        or not std::equal(digest.begin(), digest.end(), f.data()))
++      return false;
++    TunnelNonce tnonce{};
++    std::copy_n(noncePtr, tnonce.size(), tnonce.begin());
++    buf.base = f.data() + EncryptedFrameOverheadSize;
++    buf.cur = buf.base;
++    buf.sz = f.size() - EncryptedFrameOverheadSize;
++    if (not crypto->xchacha20(buf, shared, tnonce))
++      return false;
++    return std::memcmp(buf.base, Magic.data(), Magic.size()) == 0
++        and std::memcmp(buf.base + Magic.size(), rxID.data(), PATHIDSIZE) == 0;
++  }
++
++  void
++  LeaseGateImpl::PresentLease(const RouterID& client, Lease lease)
++  {
++    if (not m_IsRelay)
++      return;
++    const auto now = NowSec();
++    if (lease.msg.size() != 64 or (lease.sig.size() != 256 and lease.sig.size() != 512))
++    {
++      Reply(client, false, lease.expiry, lease.msg, "malformed lease");
++      return;
++    }
++    if (m_Clients.size() >= MaxClients and not m_Clients.count(client))
++    {
++      Reply(client, false, lease.expiry, lease.msg, "edge busy");
++      return;
++    }
++    auto& c = m_Clients[client];
++    if (c.acceptedMsg == lease.msg and c.expiry > now)
++    {
++      Reply(client, true, c.expiry, lease.msg, "");
++      return;
++    }
++    if (c.pending or now < c.lastCheck + CheckInterval)
++      return;  // the client retries
++    c.pending = true;
++    c.lastCheck = now;
++    m_Router->QueueDiskIO(
++        [this, client, lease, host = m_ServiceHost, port = m_ServicePort, body = LeaseJson(lease)] {
++          std::string err;
++          bool ok = false;
++          uint64_t expiry = 0;
++          if (auto resp = HttpCheck(host, port, body, err))
++          {
++            ok = JsonTrue(*resp, "ok");
++            expiry = JsonUint(*resp, "expiry").value_or(0);
++            err = JsonString(*resp, "reason").value_or(ok ? "" : "refused");
++          }
++          m_Router->loop()->call([this, client, lease, ok, expiry, err] {
++            OnChecked(client, lease, ok, expiry, err);
++          });
++        });
++  }
++
++  void
++  LeaseGateImpl::OnChecked(
++      const RouterID& client, Lease lease, bool ok, uint64_t expiry, std::string reason)
++  {
++    auto& c = m_Clients[client];
++    c.pending = false;
++    if (ok and expiry == lease.expiry and expiry > NowSec())
++    {
++      c.expiry = std::max(c.expiry, expiry);
++      c.acceptedMsg = lease.msg;
++      log::info(logcat, "client {}: lease accepted, until {}", Short(client), expiry);
++      Reply(client, true, expiry, lease.msg, "");
++    }
++    else
++    {
++      log::info(logcat, "client {}: lease refused: {}", Short(client), reason);
++      Reply(client, false, lease.expiry, lease.msg, reason);
++    }
++  }
++
++  void
++  LeaseGateImpl::Reply(
++      const RouterID& client, bool ok, uint64_t expiry, const std::string& msg, std::string reason)
++  {
++    auto* m = new dht::LeaseReplyMessage{dht::Key_t{m_Router->pubkey()}};
++    m->ok = ok;
++    m->expiry = expiry;
++    m->msg = msg;
++    if (reason.size() > 200)
++      reason.resize(200);
++    m->reason = std::move(reason);
++    m_Router->dht()->impl->DHTSendTo(client, m, false);
++  }
++
++  void
++  LeaseGateImpl::Tick()
++  {
++    if (not m_IsRelay)
++    {
++      ClientTick();
++      return;
++    }
++    // a client's paths end with its lease
++    const auto now = NowSec();
++    for (auto& [client, c] : m_Clients)
++    {
++      if (c.expiry > now)
++      {
++        c.hops.erase(
++            std::remove_if(
++                c.hops.begin(), c.hops.end(), [](const auto& w) { return w.expired(); }),
++            c.hops.end());
++        continue;
++      }
++      size_t dropped = 0;
++      for (auto& w : c.hops)
++      {
++        if (auto hop = w.lock(); hop and not hop->destroy)
++        {
++          hop->destroy = true;
++          dropped++;
++        }
++      }
++      c.hops.clear();
++      if (dropped)
++        log::info(
++            logcat, "client {}: lease ended; dropped {} of its paths", Short(client), dropped);
++    }
++    if (now >= m_LastPrune + 60)
++    {
++      m_LastPrune = now;
++      for (auto itr = m_Clients.begin(); itr != m_Clients.end();)
++      {
++        const auto& c = itr->second;
++        if (not c.pending and c.hops.empty() and c.expiry + 600 < now and c.lastCheck + 600 < now)
++          itr = m_Clients.erase(itr);
++        else
++          ++itr;
++      }
++    }
++  }
++
++  // ---------------------------------------------------------------- client side
++
++  std::optional<RouterID>
++  LeaseGateImpl::LeaseEdge() const
++  {
++    if (m_IsRelay)
++      return std::nullopt;
++    return m_Edge;
++  }
++
++  bool
++  LeaseGateImpl::HaveLease() const
++  {
++    return not m_IsRelay and m_AcceptedExpiry > NowSec();
++  }
++
++  void
++  LeaseGateImpl::ClientTick()
++  {
++    const auto now = NowSec();
++    std::error_code ec;
++    const auto mtime = fs::last_write_time(m_LeaseFile, ec);
++    if (not ec and (not m_LeaseMtime or *m_LeaseMtime != mtime))
++    {
++      std::string err;
++      if (auto l = ReadLeaseFile(m_LeaseFile, err))
++      {
++        m_LeaseMtime = mtime;
++        if (not m_Lease or m_Lease->msg != l->msg)
++        {
++          m_Lease = std::move(l);
++          m_LastSent = 0;
++        }
++      }
++      else
++        log::debug(logcat, "lease file {}: {}", m_LeaseFile.string(), err);  // mid-write: next tick
++    }
++    // stay connected to the edge, lease or not (gateways are reached through it too)
++    if (not m_Router->HasSessionTo(m_Edge))
++    {
++      if (now < m_LastConnect + 5)
++        return;
++      m_LastConnect = now;
++      if (auto rc = m_Router->nodedb()->Get(m_Edge))
++        m_Router->TryConnectAsync(*rc, 5);
++      else
++        m_Router->LookupRouter(m_Edge, [r = m_Router](const auto& found) {
++          if (not found.empty())
++            r->TryConnectAsync(found[0], 5);
++        });
++      return;
++    }
++    if (not m_Lease or m_Lease->expiry <= now)
++      return;
++    const bool accepted = m_AcceptedMsg == m_Lease->msg;
++    if (now >= m_LastSent + (accepted ? ResendInterval : RetryInterval))
++      SendLease();
++  }
++
++  void
++  LeaseGateImpl::SendLease()
++  {
++    m_LastSent = NowSec();
++    auto* m = new dht::LeaseMessage{dht::Key_t{m_Router->pubkey()}};
++    m->gateway = m_Lease->gateway;
++    m->expiry = m_Lease->expiry;
++    m->msg = m_Lease->msg;
++    m->sig = m_Lease->sig;
++    m_Router->dht()->impl->DHTSendTo(m_Edge, m, true);
++  }
++
++  void
++  LeaseGateImpl::OnLeaseReply(
++      const RouterID& edge,
++      bool ok,
++      uint64_t expiry,
++      const std::string& msg,
++      const std::string& reason)
++  {
++    if (m_IsRelay or edge != m_Edge or not m_Lease or msg != m_Lease->msg)
++      return;
++    if (ok)
++    {
++      if (m_AcceptedMsg != msg)
++        log::info(logcat, "edge {} accepted the lease, until {}", Short(edge), expiry);
++      m_AcceptedMsg = msg;
++      m_AcceptedExpiry = std::max(m_AcceptedExpiry, expiry);
++    }
++    else
++      log::warning(logcat, "edge {} refused the lease: {}", Short(edge), reason);
++  }
++}  // namespace llarp
+diff --git a/llarp/router/lease_gate.hpp b/llarp/router/lease_gate.hpp
+new file mode 100644
+index 000000000..454ff2df9
+--- /dev/null
++++ b/llarp/router/lease_gate.hpp
+@@ -0,0 +1,87 @@
++#pragma once
++
++// XMR-LLARP (milestone G3): access leases in llarpd.
++//
++// A client that mines through a gateway holds an access lease (see the snode repo's
++// SNODE_WALLET_PLAN.md, Section 5). It presents the lease to one relay, its edge, with a
++// DHT message sent straight over the link ('L'); the edge checks it with the snode's
++// lease service and answers ('K'). While the client's lease is current the edge builds
++// its paths as usual. Without one, the edge only builds paths whose next hop is a mining
++// gateway, and marks them so the gateway ends them there (no further hops, no hidden
++// services, no exit). When the lease runs out, the edge drops the client's paths.
++//
++// This header is only the interface, so the path and DHT code can call it without
++// linking to the router; the implementation is in lease_gate.cpp.
++
++#include <llarp/crypto/encrypted_frame.hpp>
++#include <llarp/path/path_types.hpp>
++#include <llarp/router_id.hpp>
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++
++namespace llarp
++{
++  namespace path
++  {
++    struct TransitHop;
++  }
++
++  struct LeaseGate
++  {
++    struct Lease
++    {
++      RouterID gateway;
++      uint64_t expiry = 0;  // unix seconds
++      std::string msg;      // raw bytes (64)
++      std::string sig;      // raw bytes (the gateway key's modulus length)
++    };
++
++    virtual ~LeaseGate() = default;
++
++    // ---- relay side (edges and gateways); called on the logic thread unless noted
++
++    /// may this path, from a client (fromClient) or a relay, end here?
++    virtual bool
++    AllowTerminal(const std::shared_ptr<path::TransitHop>& hop, bool fromClient) = 0;
++
++    /// may this path go on to hop->info.upstream? For a lease-free client path to a
++    /// gateway it writes the gateway's marker into frames[7].
++    virtual bool
++    AllowForward(
++        const std::shared_ptr<path::TransitHop>& hop,
++        bool fromClient,
++        std::array<EncryptedFrame, 8>& frames) = 0;
++
++    /// worker thread: is this frame an edge's lease-free marker for the path with this
++    /// rxID at this gateway?
++    virtual bool
++    IsLeaseFreeMarker(const EncryptedFrame& frame, const PathID_t& rxID) const = 0;
++
++    /// a client presented a lease ('L')
++    virtual void
++    PresentLease(const RouterID& client, Lease lease) = 0;
++
++    // ---- client side
++
++    /// the relay this client presents its lease to and builds every path through
++    virtual std::optional<RouterID>
++    LeaseEdge() const = 0;
++
++    /// has the edge accepted a lease that is still current?
++    virtual bool
++    HaveLease() const = 0;
++
++    /// the edge's answer ('K')
++    virtual void
++    OnLeaseReply(
++        const RouterID& edge,
++        bool ok,
++        uint64_t expiry,
++        const std::string& msg,
++        const std::string& reason) = 0;
++  };
++}  // namespace llarp
+diff --git a/llarp/router/lease_gate_impl.hpp b/llarp/router/lease_gate_impl.hpp
+new file mode 100644
+index 000000000..24033018d
+--- /dev/null
++++ b/llarp/router/lease_gate_impl.hpp
+@@ -0,0 +1,124 @@
++#pragma once
++
++// XMR-LLARP (G3): the access-lease gate; the interface and the overview are in
++// lease_gate.hpp.
++
++#include "lease_gate.hpp"
++
++#include <llarp/util/fs.hpp>
++
++#include <atomic>
++#include <optional>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++namespace llarp
++{
++  struct AbstractRouter;
++
++  class LeaseGateImpl final : public LeaseGate
++  {
++   public:
++    /// a relay that checks leases with its snode's lease service (host:port)
++    static std::unique_ptr<LeaseGateImpl>
++    Relay(AbstractRouter* r, const std::string& service);
++
++    /// a client that presents the lease in leaseFile to edge
++    static std::unique_ptr<LeaseGateImpl>
++    Client(AbstractRouter* r, RouterID edge, fs::path leaseFile);
++
++    /// the ledger's mining gateways (from the ledger whitelist's 'gateway' lines)
++    void
++    SetGateways(std::unordered_set<RouterID> gateways);
++
++    /// every couple of seconds, on the logic thread
++    void
++    Tick();
++
++    bool
++    AllowTerminal(const std::shared_ptr<path::TransitHop>& hop, bool fromClient) override;
++
++    bool
++    AllowForward(
++        const std::shared_ptr<path::TransitHop>& hop,
++        bool fromClient,
++        std::array<EncryptedFrame, 8>& frames) override;
++
++    bool
++    IsLeaseFreeMarker(const EncryptedFrame& frame, const PathID_t& rxID) const override;
++
++    void
++    PresentLease(const RouterID& client, Lease lease) override;
++
++    std::optional<RouterID>
++    LeaseEdge() const override;
++
++    bool
++    HaveLease() const override;
++
++    void
++    OnLeaseReply(
++        const RouterID& edge,
++        bool ok,
++        uint64_t expiry,
++        const std::string& msg,
++        const std::string& reason) override;
++
++   private:
++    explicit LeaseGateImpl(AbstractRouter* r) : m_Router(r)
++    {}
++
++    struct ClientState
++    {
++      uint64_t expiry = 0;      // the latest accepted lease's expiry (unix seconds)
++      std::string acceptedMsg;  // that lease's message
++      bool pending = false;     // a check is running
++      uint64_t lastCheck = 0;
++      std::vector<std::weak_ptr<path::TransitHop>> hops;  // paths built on the lease
++    };
++
++    bool
++    Leased(const RouterID& client) const;
++
++    void
++    Bind(const std::shared_ptr<path::TransitHop>& hop);
++
++    bool
++    WriteMarker(EncryptedFrame& frame, const RouterID& gateway, const PathID_t& txID) const;
++
++    void
++    OnChecked(const RouterID& client, Lease lease, bool ok, uint64_t expiry, std::string reason);
++
++    void
++    Reply(const RouterID& client, bool ok, uint64_t expiry, const std::string& msg, std::string reason);
++
++    void
++    ClientTick();
++
++    void
++    SendLease();
++
++    AbstractRouter* m_Router;
++    bool m_IsRelay = false;
++
++    // relay
++    std::string m_ServiceHost;
++    uint16_t m_ServicePort = 0;
++    std::unordered_set<RouterID> m_Gateways;
++    std::atomic<bool> m_SelfGateway{false};
++    std::unordered_map<RouterID, ClientState> m_Clients;
++    uint64_t m_LastPrune = 0;
++
++    // client
++    RouterID m_Edge;
++    fs::path m_LeaseFile;
++    std::optional<fs::file_time_type> m_LeaseMtime;
++    std::optional<Lease> m_Lease;  // the latest lease from the file
++    std::string m_AcceptedMsg;
++    uint64_t m_AcceptedExpiry = 0;
++    uint64_t m_LastSent = 0;
++    uint64_t m_LastConnect = 0;
++  };
++}  // namespace llarp
+diff --git a/llarp/router/router.cpp b/llarp/router/router.cpp
+index 856b1aab0..897a079b3 100644
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -262,6 +262,23 @@ namespace llarp
+     if (m_isServiceNode)
+       log::info(logcat, "Running as a relay");
+ 
++    // XMR-LLARP (G3): access leases
++    if (m_isServiceNode and not conf.router.m_leaseService.empty())
++    {
++      if (not whitelistRouters)
++        throw std::runtime_error{
++            "[router]:lease-service needs [router]:ledger-whitelist (it names the gateways)"};
++      m_leaseGateImpl = LeaseGateImpl::Relay(this, conf.router.m_leaseService);
++    }
++    else if (not m_isServiceNode and conf.network.m_leaseEdge)
++    {
++      if (conf.network.m_leaseFile.empty())
++        throw std::runtime_error{"[network]:lease-edge needs [network]:lease-file"};
++      m_leaseGateImpl =
++          LeaseGateImpl::Client(this, *conf.network.m_leaseEdge, conf.network.m_leaseFile);
++    }
++    leaseGate = m_leaseGateImpl.get();
++
+     log::debug(logcat, "Initializing key manager");
+     if (not m_keyManager->initialize(conf, true, isSNode))
+       throw std::runtime_error("KeyManager failed to initialize");
+@@ -1009,6 +1026,7 @@ namespace llarp
+       return;
+ 
+     std::vector<RouterID> active, pending;
++    std::unordered_set<RouterID> gateways;
+     size_t bad = 0;
+     {
+       fs::ifstream in{m_ledgerWhitelistFile.string()};
+@@ -1035,6 +1053,8 @@ namespace llarp
+           active.emplace_back(pk);
+         else if (kind == "pending")
+           pending.emplace_back(pk);
++        else if (kind == "gateway")
++          gateways.emplace(pk);  // XMR-LLARP (G3): a mining gateway (also listed active)
+         else
+           bad++;
+       }
+@@ -1051,6 +1071,8 @@ namespace llarp
+     log::info(
+         logcat, "Snode ledger whitelist: {} active, {} pending snodes", active.size(), pending.size());
+     SetRouterWhitelist(active, pending, {});
++    if (m_leaseGateImpl)
++      m_leaseGateImpl->SetGateways(std::move(gateways));
+   }
+ 
+   void
+@@ -1210,6 +1232,8 @@ namespace llarp
+     LogInfo("have ", _nodedb->NumLoaded(), " routers");
+ 
+     _loop->call_every(ROUTER_TICK_INTERVAL, weak_from_this(), [this] { Tick(); });
++    if (m_leaseGateImpl)
++      _loop->call_every(2s, weak_from_this(), [this] { m_leaseGateImpl->Tick(); });
+     m_RoutePoker->Start(this);
+     _running.store(true);
+     _startedAt = Now();
+diff --git a/llarp/router/router.hpp b/llarp/router/router.hpp
+index cf183c634..f7a2a5680 100644
+--- a/llarp/router/router.hpp
++++ b/llarp/router/router.hpp
+@@ -21,6 +21,7 @@
+ #include "rc_gossiper.hpp"
+ #include "rc_lookup_handler.hpp"
+ #include "route_poker.hpp"
++#include "lease_gate_impl.hpp"
+ #include <llarp/routing/message_parser.hpp>
+ #include <llarp/service/context.hpp>
+ #include <llarp/util/buffer.hpp>
+@@ -65,6 +66,9 @@ namespace llarp
+     void
+     ReloadLedgerWhitelist();
+ 
++    /// XMR-LLARP (G3): access leases (relay: lease-service; client: lease-edge)
++    std::unique_ptr<LeaseGateImpl> m_leaseGateImpl;
++
+     path::BuildLimiter m_PathBuildLimiter;
+ 
+     std::shared_ptr<EventLoopWakeup> m_Pump;
+diff --git a/llarp/service/endpoint.cpp b/llarp/service/endpoint.cpp
+index f3050fe25..694773ade 100644
+--- a/llarp/service/endpoint.cpp
++++ b/llarp/service/endpoint.cpp
+@@ -23,6 +23,7 @@
+ #include <llarp/nodedb.hpp>
+ #include <llarp/profiling.hpp>
+ #include <llarp/router/abstractrouter.hpp>
++#include <llarp/router/lease_gate.hpp>
+ #include <llarp/router/route_poker.hpp>
+ #include <llarp/routing/dht_message.hpp>
+ #include <llarp/routing/path_transfer_message.hpp>
+@@ -110,10 +111,14 @@ namespace llarp::service
+     }
+     else
+     {
+-      LogWarn(
+-          "could not publish descriptors for endpoint ",
+-          Name(),
+-          " because we couldn't get enough valid introductions");
++      // XMR-LLARP (G3): expected while a lease holder has no lease (no paths to publish on)
++      if (const auto gate = Router()->leaseGate; gate and gate->LeaseEdge() and not gate->HaveLease())
++        LogDebug("not publishing descriptors for endpoint ", Name(), ": no access lease");
++      else
++        LogWarn(
++            "could not publish descriptors for endpoint ",
++            Name(),
++            " because we couldn't get enough valid introductions");
+       BuildOne();
+       return;
+     }

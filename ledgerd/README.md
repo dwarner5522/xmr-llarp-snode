@@ -6,7 +6,7 @@ The LLARP_Monero snode ledger: a CometBFT v0.38 ABCI application. It records:
 - the round-robin payee schedule, with each payee's payout split
 - proven payments to payees' contributors, and each address's rewards received
 
-It holds no funds. The design is in [`../../SNODE_WALLET_PLAN.md`](../../SNODE_WALLET_PLAN.md).
+It holds no funds. The design is in the project's `SNODE_WALLET_PLAN.md` (kept outside this repo).
 
 This started as a **copy** of `xbt-llarp-snode/ledgerd`: same envelope, epochs and round robin. The registration and stake logic is new.
 
@@ -21,6 +21,7 @@ This started as a **copy** of `xbt-llarp-snode/ledgerd`: same envelope, epochs a
 | Confirmations | 10, for staked outputs, spends and anchors |
 | Withdraw cooldown | 1 epoch before the same outputs can back a stake again |
 | Prepared registration | Valid at most 14 days |
+| Access (G2) | `min_hashrate` 500 H/s, `lease_seconds` 120, `pseudo_share_seconds` 10 |
 
 ## Layout
 
@@ -32,7 +33,9 @@ This started as a **copy** of `xbt-llarp-snode/ledgerd`: same envelope, epochs a
 | `app/state.go` | State, stake accounting, payout split, round robin |
 | `app/app.go` | ABCI: PrepareProposal (filters transactions and adds Monero anchors), ProcessProposal, FinalizeBlock, Query |
 | `monero/client.go` | monerod and wallet-rpc client with digest auth over one kept-alive connection |
-| `cmd/llarp-ledgerd` | `serve` and the transaction commands |
+| `app/lease.go` | Access leases (G2): partially blind RSA verification (checked against draft-irtf-cfrg-partially-blind-rsa-02's vectors and a lease made by `xmrsnode/blindrsa.py`), lease claims |
+| `leases/service.go` | The lease service: `/check` for the router, `/gossip` between snodes |
+| `cmd/llarp-ledgerd` | `serve`, `leases-serve`, and the transaction commands (`lease-config` among them) |
 
 ## Build and test
 
@@ -138,12 +141,20 @@ New query: `/validators` lists the committee, each validator's power, and the bl
 - Proving the same transaction again, or for another epoch, was refused ("already claimed").
 - A payment to the operator alone couldn't be proven ("doesn't pay contributor …").
 
+## Access leases (G2)
+
+- **`lease-config -key identity.key [-lease-key HEX|none] [-gossip host:port|none]`** sets a snode's lease-signing key (gateways) and lease gossip address (every snode that admits clients). Only the snode key can set them, and a nonce stops old configurations being replayed. No two snodes may share a lease key.
+- **`serve -whitelist-out <file>`** writes, after the `active` and `pending` lines, a `gateway <pubkey>` line for each active snode with a lease key. The patched llarpd (G3) lets clients without a lease build paths only to those snodes.
+- **`/leases`** lists the active snodes' keys and gossip addresses, with the chain id and the lease parameters. It's all a router or client needs to check or request leases.
+- **`leases-serve -key identity.key -listen 127.0.0.1:3345 -gossip-listen 0.0.0.0:3346`** runs the lease service (see the snode README).
+
 ## Known limits (v0)
 
 - State is in memory. Restarts replay from genesis, which is fine for testing; persistence comes later.
 - Health votes (reachability between snodes) aren't in yet. Liveness only covers signing ledger blocks, not routing traffic; that needs the patched llarpd (M6).
 - The committee sample is approximate (hash ÷ stake ranking) rather than an exact weighted lottery. It's deterministic and favours stake, which is enough for now.
 - Pending registrations that never fill are kept until deregistered.
-- **Ledger upgrades:** state fields added in M7 change the app hash, so a ledger started by an older binary won't replay with this one. Restart devnets with `init-devnet`.
+- **Ledger upgrades:** state fields added in M7 and G2 change the app hash, so a ledger started by an older binary won't replay with this one. Restart devnets with `init-devnet`.
+- **Lease gossip goes directly to every active snode,** which is fine at the network's size now; an epidemic relay can replace it later. Gossip is plain HTTP; claims are signed, and a lease ID is a hash that reveals nothing about the client.
 - **Proven payments are public:** the txid and each contributor's amount. The payer's address isn't revealed.
 - **Self-payment:** an operator that is the only contributor can pay itself and have it recorded. Payment records show money reached contributors, not where it came from.
