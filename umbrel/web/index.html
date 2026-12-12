@@ -93,7 +93,9 @@
         <button id="r-power" onclick="act('/api/router', {on: !S.router.on})">…</button>
         <button onclick="act('/api/router/restart', {})">Restart</button>
         <button onclick="editPublic()">Public IP / port…</button>
+        <a id="r-boot" class="hidden" href="api/bootstrap" download="xmr-llarp-snode.signed"><button>Download bootstrap file</button></a>
       </div>
+      <div class="sub hidden" id="r-boot-help" style="margin-top:6px">XMR LLARP Clients need this file to find the network: in the client, choose it under Bootstrap file (or run <span class="mono">xmr-llarp-client config bootstrap &lt;file&gt;</span>).</div>
     </div>
 
     <!-- ledger node -->
@@ -311,6 +313,8 @@ function render() {
   $("r-enf").textContent = r.enforced ? "followed (only the ledger's snodes)" : "not followed";
   $("r-err").textContent = r.error || "";
   $("r-power").textContent = r.on ? "Turn off" : "Turn on";
+  show("r-boot", !!r.bootstrap);
+  show("r-boot-help", !!r.bootstrap);
 
   const l = s.ledger;
   show("l-none", !l.local);

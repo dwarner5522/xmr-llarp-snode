@@ -73,8 +73,9 @@ for a mainnet notice; stakes are made, and money is at risk, only in the operato
 ## The control page
 
 - **Monero node:** synced or not, and any problem (wrong network, login refused).
-- **Router:** address, public IP and port (detected, or set by hand), on/off, restart, and
-  whether it follows the ledger's snode list (M6).
+- **Router:** address, public IP and port (detected, or set by hand), on/off, restart,
+  whether it follows the ledger's snode list (M6), and **Download bootstrap file**: the relay's
+  `self.signed`, which XMR LLARP Clients start from (`/api/bootstrap`, behind the Umbrel login).
 - **Ledger node:** join a ledger (paste its genesis file and a peer) or start a new one; height,
   validator, peer address to give others, genesis download, LAN sharing.
 - **This snode:** until it's registered, a form for the operator's address, stake, fee and

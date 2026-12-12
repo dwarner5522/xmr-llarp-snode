@@ -5,7 +5,7 @@ storage:
   dataRoot: data
 category: networking
 name: XMR LLARP Snode
-version: "0.2.0"
+version: "0.2.1"
 tagline: Run an LLARP service node backed by Monero stakes
 description: >-
   Runs an XMR LLARP service node: a relay on the LLARP onion network, plus a node of the snode
@@ -34,10 +34,9 @@ description: >-
 
   Works on umbrelOS 1.0 and later and on Umbrel 0.5.4. It can run next to the LLARP app.
 releaseNotes: >-
-  Adds the mining gateway (off until you turn it on): P2Pool on your Monero node, a stratum
-  proxy for XMR LLARP Clients and the access-lease service. Turning it on also makes the relay
-  use only the ledger's snodes and check clients' access leases. The relay now needs a tun
-  device, which this version's compose file passes in.
+  Adds a "Download bootstrap file" button to the Router card. XMR LLARP Clients need this file
+  (the snode's signed router contact) to find the network: choose it in the client under
+  Bootstrap file (client 0.1.2 or later).
 developer: dwarner5522
 website: https://github.com/dwarner5522/xmr-llarp-snode
 dependencies:

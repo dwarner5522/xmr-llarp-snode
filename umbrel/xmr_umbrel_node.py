@@ -416,6 +416,7 @@ def status():
             "error": None if rst["running"] else (backoff.get("router", {}).get("error") or r.startup_problem()),
             "version": llarpd_version(),
             "enforced": ctl.ledger_enforced(),
+            "bootstrap": bool(bootstrap_file()),
         },
         "ledger": {
             "local": gst["local"],
@@ -468,6 +469,12 @@ def gateway_status():
 
 
 _version = None
+
+
+def bootstrap_file():
+    """llarpd's self.signed, once it has made one."""
+    f = ctl.router.data_dir() / "self.signed"
+    return f if f.is_file() and f.stat().st_size > 0 else None
 
 
 def llarpd_version():
@@ -631,10 +638,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def send(self, code, data, ctype="application/json"):
+    def send(self, code, data, ctype="application/json", filename=None):
         raw = data if isinstance(data, bytes) else json.dumps(data, default=str).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -647,6 +656,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
         if path == "/icon.svg":
             return self.send(200, (WEB_DIR / "icon.svg").read_bytes(), "image/svg+xml")
+        if path == "/api/bootstrap":
+            # this relay's signed router contact: XMR LLARP Clients bootstrap from it (it's
+            # public: llarpd gossips it to every peer)
+            rc = bootstrap_file()
+            if not rc:
+                return self.send(404, {"error": "the router hasn't made its contact yet: start it once"})
+            return self.send(200, rc.read_bytes(), "application/octet-stream", "xmr-llarp-snode.signed")
         self.handle_api("GET", path, {})
 
     def do_POST(self):
