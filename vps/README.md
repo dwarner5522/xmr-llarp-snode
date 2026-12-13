@@ -30,8 +30,8 @@ staked and paid from your **XMR LLARP Wallet**; your stake never leaves it.
 ## Install
 
 ```sh
-wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.0/xmr-llarp-snode_0.1.0_amd64.deb
-sudo apt install ./xmr-llarp-snode_0.1.0_amd64.deb
+wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.1/xmr-llarp-snode_0.1.1_amd64.deb
+sudo apt install ./xmr-llarp-snode_0.1.1_amd64.deb
 ```
 
 (`arm64` for ARM servers.) The service starts at once and at every boot. The user who ran
@@ -127,5 +127,5 @@ pushed. By hand, with Docker:
 
 ```sh
 cd xmr-llarp-snode
-docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.0 --target out --output type=local,dest=dist .
+docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.1 --target out --output type=local,dest=dist .
 ```

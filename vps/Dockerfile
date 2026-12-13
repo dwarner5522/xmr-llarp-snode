@@ -5,7 +5,7 @@
 # Builds on Ubuntu 22.04 (glibc 2.35), and vps/build-deb.sh bundles every other library,
 # so the package installs on Debian 12/13 and Ubuntu 22.04/24.04.
 # From the xmr-llarp-snode directory:
-#   docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.0 --target out --output type=local,dest=dist .
+#   docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.1 --target out --output type=local,dest=dist .
 
 ARG BASE=ubuntu:22.04
 

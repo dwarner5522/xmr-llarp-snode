@@ -73,14 +73,18 @@ class MoneroRpc:
         if algorithm == "MD5-SESS":
             ha1 = h(f"{ha1}:{c['nonce']}:{cnonce}")
         ha2 = h(f"POST:{path}")
-        fields = [f'username="{self.user}"', f'realm="{c.get("realm", "")}"', f'nonce="{c["nonce"]}"', f'uri="{path}"',
+        nonce, realm = c["nonce"], c.get("realm", "")
+        fields = [f'username="{self.user}"', f'realm="{realm}"', f'nonce="{nonce}"', f'uri="{path}"',
                   f"algorithm={c.get('algorithm', 'MD5')}"]
         if "auth" in c.get("qop", "").split(","):
-            fields += ["qop=auth", f"nc={nc}", f'cnonce="{cnonce}"', f'response="{h(f"{ha1}:{c["nonce"]}:{nc}:{cnonce}:auth:{ha2}")}"']
+            response = h(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
+            fields += ["qop=auth", f"nc={nc}", f'cnonce="{cnonce}"', f'response="{response}"']
         else:
-            fields.append(f'response="{h(f"{ha1}:{c["nonce"]}:{ha2}")}"')
+            response = h(f"{ha1}:{nonce}:{ha2}")
+            fields.append(f'response="{response}"')
         if "opaque" in c:
-            fields.append(f'opaque="{c["opaque"]}"')
+            opaque = c["opaque"]
+            fields.append(f'opaque="{opaque}"')
         return "Digest " + ", ".join(fields)
 
     def _post(self, path, payload):
