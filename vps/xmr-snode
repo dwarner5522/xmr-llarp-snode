@@ -140,8 +140,8 @@ def cmd_status(a):
         row("chain", node["chain_id"])
     else:
         row("state", bad(g["error"] or "starting"))
-    if g["node_id"] and r["public_ip"]:
-        row("peer address", f"{g['node_id']}@{r['public_ip']}:{g['p2p_port']}")
+    if g["node_id"]:
+        row("peer address", peer_address(g, r))
     if g["rpc_shared"] and r["public_ip"]:
         row("RPC for clients", f"http://{r['public_ip']}:{g['rpc_port']}")
 
@@ -163,6 +163,12 @@ def cmd_status(a):
     print(bold("\nOpen these ports in the firewall"))
     for p in st["ports"]:
         print(f"  {p}")
+
+
+def peer_address(g, r):
+    """<node id>@<public ip>:<port> (the service already gives the full form)."""
+    nid = g["node_id"]
+    return nid if "@" in nid else f"{nid}@{r['public_ip'] or '?'}:{g['p2p_port']}"
 
 
 def sn_summary(g):
@@ -324,9 +330,9 @@ def cmd_ledger(a):
         g, r = st["ledger"], st["router"]
         row("chain", g["chain_id"])
         row("node", json.dumps(g["node"]) if g["node"] else (g["error"] or "not running"))
-        row("node id", g["node_id"] or "?")
-        if g["node_id"] and r["public_ip"]:
-            row("peer address", f"{g['node_id']}@{r['public_ip']}:{g['p2p_port']}  " + dim("(give this to other snodes)"))
+        row("node id", g["node_id"].split("@")[0] if g["node_id"] else "?")
+        if g["node_id"]:
+            row("peer address", peer_address(g, r) + "  " + dim("(give this to other snodes)"))
         row("RPC shared", "yes" if g["rpc_shared"] else "no (127.0.0.1 only)")
     elif a.action == "genesis":
         out = json.dumps(call("GET", "/api/genesis"), indent=2)
@@ -360,6 +366,71 @@ def cmd_ledger(a):
     elif a.action == "restart":
         call("POST", "/api/ledger/restart")
         print("restarting the ledger node")
+    elif a.action == "peers":
+        show_peers(call("GET", "/api/ledger/peers"))
+    elif a.action == "reconnect":
+        res = call("POST", "/api/ledger/reconnect", {"peers": a.peer or [], "replace": a.replace,
+                                                     "fresh_addrbook": not a.keep_addrbook})
+        print("Reconnecting the ledger node; its chain data is kept, so it carries on from "
+              + (f"height {res['height']}." if res["height"] else "the last block it stored."))
+        for p in res["peers"]:
+            row("peer", p)
+        if not a.no_wait:
+            follow_sync()
+
+
+def show_peers(res):
+    node = res["node"]
+    if node:
+        when = (f"  (last block {node['latest_block_time'][:19].replace('T', ' ')} UTC)" if node["height"]
+                else "  (no blocks yet)")
+        row("height", f"{node['height']}  " + ("catching up" if node["catching_up"] else good("synced")) + dim(when))
+    else:
+        row("node", bad(res["error"] or "not running"))
+    for p in res["configured"]:
+        row("configured peer", p)
+    if not res["configured"]:
+        row("configured peer", bad("none: xmr-snode ledger reconnect --peer <node id>@<host>:26666"))
+    if res["connected"] is not None:
+        row("connected", f"{len(res['connected'])} peer(s)" if res["connected"] else bad("no peers"))
+        for p in res["connected"]:
+            row("", f"{p['id']}@{p['address']}  {'out' if p['outbound'] else 'in'}" + dim(f"  {p['moniker'] or ''}"))
+
+
+def follow_sync():
+    """Show the node coming back and catching up, until it's synced (Ctrl-C stops watching only)."""
+    print(dim("Watching it sync (Ctrl-C stops watching; the node keeps going)."))
+    last, started, since = None, time.time(), None
+    try:
+        while True:
+            time.sleep(5)
+            res = call("GET", "/api/ledger/peers")
+            node, n = res["node"], len(res["connected"] or [])
+            if not node:
+                if time.time() - started > 120:
+                    raise Failed(f"the ledger node didn't come back: {res['error']} (xmr-snode logs cometbft)")
+                continue
+            h = node["height"]
+            rate = ""
+            if last is None:
+                print(f"  resumed at height {h}")
+            elif h > last[0]:
+                rate = f", {(h - last[0]) / (time.time() - last[1]):.1f} blocks/s"
+            if last is None or h != last[0]:
+                last = (h, time.time())
+            print(f"  height {h}, {n} peer(s){rate}" + ("" if node["catching_up"] else "  " + good("synced")))
+            if not node["catching_up"] and n:
+                return
+            if n == 0:
+                since = since or time.time()
+                if time.time() - since > 90:
+                    print(bad("  no peer has connected in 90 s: check the peer address, and that its TCP 26666 "
+                              "is open (xmr-snode logs cometbft)"))
+                    since = time.time()
+            else:
+                since = None
+    except KeyboardInterrupt:
+        print()
 
 
 # ---------------------------------------------------------------- remote nodes
@@ -502,11 +573,14 @@ def main():
         s = sub.add_parser(name, help="this snode on the ledger" if name == "sn-status" else argparse.SUPPRESS)
         s.add_argument("--json", action="store_true")
 
-    s = sub.add_parser("ledger", help="the ledger node: join, create, info, genesis, share, restart")
-    s.add_argument("action", choices=["info", "join", "create", "genesis", "share", "restart"])
+    s = sub.add_parser("ledger", help="the ledger node: join, create, info, peers, reconnect, genesis, share, restart")
+    s.add_argument("action", choices=["info", "join", "create", "peers", "reconnect", "genesis", "share", "restart"])
     s.add_argument("value", nargs="?", help="share: on|off")
     s.add_argument("--genesis", help="join: the ledger's genesis.json")
-    s.add_argument("--peer", action="append", help="join: <node id>@<host>:<port> (repeatable)")
+    s.add_argument("--peer", action="append", help="join, reconnect: <node id>@<host>:<port> (repeatable)")
+    s.add_argument("--replace", action="store_true", help="reconnect: use only the --peer ones, drop the old peers")
+    s.add_argument("--keep-addrbook", action="store_true", help="reconnect: keep the peers CometBFT learned")
+    s.add_argument("--no-wait", action="store_true", help="reconnect: don't watch it sync")
     s.add_argument("--file", help="genesis: write it here")
     s.add_argument("--stake", default="50", help="create: XMR each snode stakes")
     s.add_argument("--epoch-blocks", type=int, default=20)

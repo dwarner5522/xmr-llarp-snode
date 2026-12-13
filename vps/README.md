@@ -30,8 +30,8 @@ staked and paid from your **XMR LLARP Wallet**; your stake never leaves it.
 ## Install
 
 ```sh
-wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.2/xmr-llarp-snode_0.1.2_amd64.deb
-sudo apt install ./xmr-llarp-snode_0.1.2_amd64.deb
+wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.3/xmr-llarp-snode_0.1.3_amd64.deb
+sudo apt install ./xmr-llarp-snode_0.1.3_amd64.deb
 ```
 
 (`arm64` for ARM servers.) The service starts at once and at every boot. The user who ran
@@ -78,6 +78,24 @@ It also works in one line, for scripts:
 xmr-snode prepare-registration --operator <address> --stake 10 --fee 5 --reserve <address>=2.5 --quiet
 ```
 
+## When the ledger stops syncing
+
+If the ledger node lost its peers (the peer moved, went offline, or the connection dropped)
+and is stuck at a height, point it at a peer again. It keeps the blocks it already has and
+carries on downloading from there:
+
+```sh
+xmr-snode ledger peers                                    # height, configured and connected peers
+xmr-snode ledger reconnect                                # redial the peers it has
+xmr-snode ledger reconnect --peer <node id>@<host>:26666  # add a peer (repeatable)
+xmr-snode ledger reconnect --replace --peer <node id>@<host>:26666   # use only this peer
+```
+
+`reconnect` updates the peer list, starts the address book afresh (CometBFT can give up on a
+peer and stop dialing it; `--keep-addrbook` keeps it), restarts the ledger node and shows it
+catching up until it's synced. Ctrl-C stops watching, not syncing; `--no-wait` doesn't watch.
+`ledger join` is only for a server with no ledger yet: it refuses to touch an existing one.
+
 ## The mining gateway
 
 ```sh
@@ -116,7 +134,7 @@ unlikely. Run your own node if you want to remove it.
 ```sh
 xmr-snode logs [service|router|ledger|cometbft|checker|gateway|p2pool|leases] [-f]
 xmr-snode router restart | public-ip <ip>|auto | on | off
-xmr-snode ledger info | genesis --file genesis.json | share on|off | restart
+xmr-snode ledger info | peers | reconnect | genesis --file genesis.json | share on|off | restart
 xmr-snode ledger create      # a new ledger, with this snode as its first validator
 xmr-snode deregister         # stakes unlock after the cooldown
 sudo systemctl restart xmr-llarp-snode
@@ -136,5 +154,5 @@ pushed. By hand, with Docker:
 
 ```sh
 cd xmr-llarp-snode
-docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.2 --target out --output type=local,dest=dist .
+docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.3 --target out --output type=local,dest=dist .
 ```

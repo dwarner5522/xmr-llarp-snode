@@ -197,9 +197,7 @@ class Ledger:
             raise LedgerError(f"can't read the genesis file: {e}") from None
         if not genesis.get("chain_id") or "app_state" not in genesis:
             raise LedgerError("that isn't a ledger genesis file")
-        for peer in peers:
-            if not re.fullmatch(r"[0-9a-f]{40}@[^:@\s]+:\d+", peer):
-                raise LedgerError(f"a peer looks like <node id>@<host>:<port>, not {peer}")
+        check_peers(peers)
         out = subprocess.run([self.s["cometbft"], "init", "--home", str(self.home)], capture_output=True, text=True)
         if out.returncode != 0:
             raise LedgerError(f"cometbft init failed: {out.stderr.strip()}")
@@ -237,6 +235,35 @@ class Ledger:
             text = set_toml(text, "p2p", "allow_duplicate_ip", "true")
             text = set_toml(text, "p2p", "addr_book_strict", "false")
         cfg.write_text(text)
+
+    def persistent_peers(self):
+        """The peers this node keeps dialing (config.toml's persistent_peers)."""
+        cfg = self.home / "config" / "config.toml"
+        m = re.search(r'^persistent_peers\s*=\s*"([^"]*)"', cfg.read_text(), re.M) if cfg.exists() else None
+        return [p for p in (m.group(1) if m else "").split(",") if p]
+
+    def set_peers(self, peers):
+        """Replace the persistent peers; takes effect at the node's next start. The chain data
+        stays, so the node goes on syncing from the height it has."""
+        if not self.local():
+            raise LedgerError("no ledger node here yet: join one first")
+        check_peers(peers)
+        self._configure(list(dict.fromkeys(peers)))
+
+    def forget_addrbook(self):
+        """Move the address book aside: CometBFT keeps peers it gave up on (or marked bad)
+        there, and with a fresh one it dials the persistent peers again from scratch."""
+        book = self.home / "config" / "addrbook.json"
+        if book.exists():
+            book.replace(book.with_name("addrbook.json.old"))
+            return True
+        return False
+
+    def connected_peers(self):
+        """The peers the running node is connected to."""
+        res = self.rpc().call("net_info")
+        return [{"id": p["node_info"]["id"], "moniker": p["node_info"].get("moniker"),
+                 "address": p.get("remote_ip"), "outbound": p.get("is_outbound")} for p in res.get("peers", [])]
 
     def reconfigure(self):
         """Apply changed settings (listen addresses, public address) to an existing node;
@@ -476,6 +503,12 @@ class Ledger:
 
     def rewards(self, address):
         return self.query(f"/rewards/{address}")
+
+
+def check_peers(peers):
+    for peer in peers:
+        if not re.fullmatch(r"[0-9a-f]{40}@[^:@\s]+:\d+", peer):
+            raise LedgerError(f"a peer looks like <node id>@<host>:<port>, not {peer}")
 
 
 def set_toml(text, section, key, value):

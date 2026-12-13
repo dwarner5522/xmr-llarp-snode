@@ -46,7 +46,7 @@ from xmrsnode.settings import NETWORKS  # noqa: E402
 from xmrsnode.wallet import WalletError  # noqa: E402 - the ledger's proof checker
 
 ENV = os.environ.get
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 SOCKET_PATH = Path(ENV("XMR_SOCKET", str(DATA / "run" / "ctl.sock")))
 STATE_FILE = DATA / "vps.json"
 OUR_CONF_D = "45-vps.ini"
@@ -191,7 +191,9 @@ def setup():
     r.settings["router_mode"] = True
     r.settings["exit_node"] = False
     r.settings["use_exit"] = None
-    r.settings.setdefault("public_port", LLARP_PORT)
+    # LLARP_PORT from /etc/default wins when it's set (the router's own default is 1090 too)
+    if "LLARP_PORT" in os.environ or not r.settings.get("public_port"):
+        r.settings["public_port"] = LLARP_PORT
     r.save()
     known = {b["name"] for b in r.settings["bootstraps"]} | {Path(b["file"]).name for b in r.settings["bootstraps"]}
     for f in r.bundled_bootstraps():
@@ -457,6 +459,34 @@ def status():
     }
 
 
+def stored_height():
+    """The last block the ledger node has, from its state file (also while it's stopped)."""
+    try:
+        f = ctl.ledger.home / "data" / "priv_validator_state.json"
+        h = int(json.loads(f.read_text()).get("height") or 0)
+    except (OSError, ValueError):
+        h = 0
+    try:
+        h = max(h, int(ctl.ledger.rpc(timeout=3).call("status")["sync_info"]["latest_block_height"]))
+    except Exception:
+        pass
+    return h
+
+
+def ledger_peers():
+    g = ctl.ledger
+    out = {"configured": g.persistent_peers() if g.local() else [], "connected": None, "node": None, "error": None}
+    try:
+        res = g.rpc(timeout=5).call("status")
+        out["node"] = {"height": int(res["sync_info"]["latest_block_height"]),
+                       "catching_up": res["sync_info"]["catching_up"],
+                       "latest_block_time": res["sync_info"]["latest_block_time"]}
+        out["connected"] = g.connected_peers()
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
 def ports():
     s = ctl.settings
     out = [f"UDP {ctl.router.settings.get('public_port')} (llarpd relay)",
@@ -543,6 +573,8 @@ def api(method, path, body):
             if name not in files:
                 raise ValueError(f"no log called {name}: service, {', '.join(files)}")
             return {"text": tail(files[name], int(body.get("bytes") or 64 * 1024))}
+        if path == "/api/ledger/peers":
+            return ledger_peers()
         if path == "/api/genesis":
             return json.loads(ctl.ledger.genesis_file().read_text())
         if path == "/api/bootstrap":
@@ -581,6 +613,9 @@ def api(method, path, body):
         log("created a new ledger")
         reset("ledger")
     elif path == "/api/ledger/join":
+        if g.local():
+            raise ValueError(f"this server already has a ledger node ({ctl.settings['ledger_chain_id']}). To keep "
+                             "its data and go on syncing from other peers: xmr-snode ledger reconnect --peer …")
         if not ctl.router_key().exists():
             raise ValueError("the router hasn't made the snode key yet: wait for it to start")
         peers = [p.strip() for p in str(body.get("peers", "")).replace(",", "\n").splitlines() if p.strip()]
@@ -595,6 +630,22 @@ def api(method, path, body):
             os.unlink(f.name)
         log(f"joined ledger {ctl.settings['ledger_chain_id']}")
         reset("ledger")
+    elif path == "/api/ledger/reconnect":
+        # keep the chain data; point the node at its peers again and restart it, so it
+        # carries on syncing from the last block it stored
+        if not g.local():
+            raise ValueError("no ledger node here yet: xmr-snode ledger join --genesis … --peer …")
+        new = [p.strip() for p in body.get("peers") or [] if p.strip()]
+        peers = new if body.get("replace") else g.persistent_peers() + new
+        if not peers:
+            raise ValueError("no peers to connect to: give one with --peer <node id>@<host>:<port>")
+        height = stored_height()  # while it's still up
+        g.set_peers(peers)
+        forgot = g.forget_addrbook() if body.get("fresh_addrbook", True) else False
+        g.stop()
+        reset("ledger")
+        result = {"peers": g.persistent_peers(), "height": height, "addrbook_reset": forgot}
+        log(f"ledger reconnecting to {len(result['peers'])} peer(s) from height {result['height']}")
     elif path == "/api/ledger/share":
         state["share_ledger_rpc"] = bool(body.get("on"))
         save_state()
