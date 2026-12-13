@@ -1,0 +1,36 @@
+[Unit]
+Description=XMR LLARP service node (relay, ledger node, mining gateway)
+Documentation=https://github.com/dwarner5522/xmr-llarp-snode/tree/main/vps
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=xmr-llarp-snode
+Group=xmr-llarp-snode
+EnvironmentFile=-/etc/default/xmr-llarp-snode
+Environment=XMR_DATA=/var/lib/xmr-llarp-snode PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=LLARPD=/usr/lib/xmr-llarp-snode/bin/llarpd P2POOL=/usr/lib/xmr-llarp-snode/bin/p2pool
+Environment=COMETBFT=/usr/lib/xmr-llarp-snode/bin/cometbft LEDGERD=/usr/lib/xmr-llarp-snode/bin/llarp-ledgerd
+Environment=MONERO_WALLET_RPC=/usr/lib/xmr-llarp-snode/bin/monero-wallet-rpc
+ExecStart=/usr/bin/python3 /usr/lib/xmr-llarp-snode/vps/xmr_vps_node.py
+# the relay's tun (mining gateway) and its ports
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+StateDirectory=xmr-llarp-snode
+StateDirectoryMode=0750
+UMask=0007
+KillMode=mixed
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

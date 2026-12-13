@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if ! getent group xmr-llarp-snode >/dev/null; then
+        addgroup --system xmr-llarp-snode >/dev/null
+    fi
+    if ! getent passwd xmr-llarp-snode >/dev/null; then
+        adduser --system --ingroup xmr-llarp-snode --home /var/lib/xmr-llarp-snode --no-create-home \
+            --shell /usr/sbin/nologin --gecos "XMR LLARP service node" xmr-llarp-snode >/dev/null
+    fi
+    # the admin who installed it may use xmr-snode without sudo (after logging in again)
+    if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
+        adduser "$SUDO_USER" xmr-llarp-snode >/dev/null 2>&1 || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null || true
+        systemctl enable xmr-llarp-snode.service >/dev/null 2>&1 || true
+        if [ -n "$2" ]; then
+            systemctl restart xmr-llarp-snode.service || true
+        else
+            systemctl start xmr-llarp-snode.service || true
+        fi
+    fi
+    if [ -z "$2" ]; then
+        cat <<'MSG'
+
+XMR LLARP service node installed and started (systemd: xmr-llarp-snode).
+
+  xmr-snode status                 check on it
+  xmr-snode ledger join --genesis genesis.json --peer <node id>@<host>:26666
+  xmr-snode prepare-registration   then paste the line into your XMR LLARP Wallet
+
+Open in the firewall: UDP 1090, TCP 26666, TCP 26667 (and TCP 3346 for a gateway).
+Settings: /etc/default/xmr-llarp-snode. Data: /var/lib/xmr-llarp-snode.
+MSG
+    fi
+fi
+exit 0

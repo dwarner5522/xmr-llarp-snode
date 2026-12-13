@@ -1,0 +1,124 @@
+name: VPS package
+
+# Builds xmr-llarp-snode_<version>_<arch>.deb (vps/) on native amd64 and arm64 runners,
+# test-installs each on Debian 12/13 and Ubuntu 22.04/24.04 (the service runs, answers
+# xmr-snode, and checks the remote Monero nodes), and on a vps-v* tag attaches them to
+# a GitHub release.
+
+on:
+  push:
+    tags: ["vps-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/vps-v* ]]; then v="${GITHUB_REF#refs/tags/vps-v}"; else v="0.0.0~dev.${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: vps/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          target: out
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=vps-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=vps-${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/*.deb
+          retention-days: 7
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04"]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist
+
+      - name: Install and run in ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euxc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -q
+            apt-get install -y -q /dist/*.deb
+            for b in llarpd p2pool cometbft llarp-ledgerd monero-wallet-rpc; do
+              ! ldd /usr/lib/xmr-llarp-snode/bin/$b 2>&1 | grep "not found"
+            done
+            /usr/lib/xmr-llarp-snode/bin/llarpd --version
+            /usr/lib/xmr-llarp-snode/bin/p2pool --version | head -1
+            /usr/lib/xmr-llarp-snode/bin/cometbft version
+            /usr/lib/xmr-llarp-snode/bin/monero-wallet-rpc --version
+            xmr-snode --help >/dev/null
+            id xmr-llarp-snode
+            # no systemd in the container: run the service as its unit would, router off
+            install -d -o xmr-llarp-snode -g xmr-llarp-snode -m 750 /var/lib/xmr-llarp-snode
+            echo "{\"router_on\": false}" > /var/lib/xmr-llarp-snode/vps.json
+            chown xmr-llarp-snode: /var/lib/xmr-llarp-snode/vps.json
+            env -i PATH=/usr/bin:/bin XMR_DATA=/var/lib/xmr-llarp-snode \
+              LLARPD=/usr/lib/xmr-llarp-snode/bin/llarpd P2POOL=/usr/lib/xmr-llarp-snode/bin/p2pool \
+              COMETBFT=/usr/lib/xmr-llarp-snode/bin/cometbft LEDGERD=/usr/lib/xmr-llarp-snode/bin/llarp-ledgerd \
+              MONERO_WALLET_RPC=/usr/lib/xmr-llarp-snode/bin/monero-wallet-rpc \
+              setpriv --reuid=xmr-llarp-snode --regid=xmr-llarp-snode --init-groups \
+              python3 /usr/lib/xmr-llarp-snode/vps/xmr_vps_node.py > /tmp/service.log 2>&1 &
+            for i in $(seq 90); do grep -q "Monero node:" /tmp/service.log && break; sleep 1; done
+            cat /tmp/service.log
+            xmr-snode status
+            xmr-snode nodes
+            xmr-snode status --json | python3 -c "import json,sys; m=json.load(sys.stdin)[\"monero\"]; assert m[\"current\"] and m[\"healthy\"] > 0, m"
+          '
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/vps-v')
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: dist
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.deb > SHA256SUMS
+          v="${GITHUB_REF_NAME#vps-v}"
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --prerelease \
+            --title "XMR LLARP Snode for VPS $v" \
+            --notes "Debian/Ubuntu packages (amd64, arm64) for running an XMR LLARP service node on a VPS: relay, ledger node and mining gateway, on remote Monero nodes with automatic failover. See [vps/README.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/vps/README.md).
+
+          **Install:** \`sudo apt install ./xmr-llarp-snode_${v}_amd64.deb\` (or \`arm64\`), then \`xmr-snode status\`. Check the download against \`SHA256SUMS\`.
+
+          **Development release:** not reviewed for real funds; the stake stays in your XMR LLARP Wallet. Licensed GPL-3.0-only." \
+            *.deb SHA256SUMS

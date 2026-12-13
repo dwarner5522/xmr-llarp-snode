@@ -1,0 +1,17 @@
+# /etc/default/xmr-llarp-snode: settings for the xmr-llarp-snode service.
+# After a change: sudo systemctl restart xmr-llarp-snode
+
+# The Monero network: mainnet, stagenet or testnet (it must match the ledger's)
+#XMR_NETWORK=mainnet
+
+# llarpd's UDP port (open it in the firewall)
+#LLARP_PORT=1090
+
+# The mining gateway's tun range, if 10.68.0.0/16 is already used on this server
+#GATEWAY_IFADDR=10.68.0.1/16
+
+# P2Pool checks hashes with 256 MB instead of about 2.5 GB (slower); for small VPSes
+#GATEWAY_LIGHT_MODE=1
+
+# How often to check the remote Monero nodes, in seconds
+#NODE_CHECK_SECONDS=60

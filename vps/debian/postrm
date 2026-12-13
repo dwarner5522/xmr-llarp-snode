@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+# purge removes the snode's data: its identity key and the ledger node's state
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/xmr-llarp-snode
+    if getent passwd xmr-llarp-snode >/dev/null; then deluser --system xmr-llarp-snode >/dev/null 2>&1 || true; fi
+    if getent group xmr-llarp-snode >/dev/null; then delgroup --system xmr-llarp-snode >/dev/null 2>&1 || true; fi
+fi
+exit 0

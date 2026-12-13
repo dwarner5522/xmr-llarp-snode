@@ -1,0 +1,15 @@
+Package: xmr-llarp-snode
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: dwarner5522 <dwarner5522@users.noreply.github.com>
+Section: net
+Priority: optional
+Homepage: https://github.com/dwarner5522/xmr-llarp-snode
+Depends: python3 (>= 3.9), geoip-database, ca-certificates, adduser
+Description: XMR LLARP service node for a VPS
+ Runs an XMR LLARP service node: an LLARP relay (llarpd), a node of the snode
+ ledger (CometBFT and llarp-ledgerd) and, if turned on, a mining gateway
+ (P2Pool, a stratum proxy and the access-lease service), as the systemd service
+ xmr-llarp-snode. It uses remote public Monero nodes, switching automatically
+ when one fails, and holds no wallet: the snode is registered and staked from
+ the operator's XMR LLARP Wallet. Manage it with the xmr-snode command.

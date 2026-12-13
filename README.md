@@ -7,6 +7,11 @@ Run an **LLARP service node (snode)** with a **Monero wallet** built in. One pro
 
 It has two front ends: a GTK desktop app (`xmr_snode_gui.py`) and a CLI (`xmr-snodectl`). Both share the same settings and running services. See [PLAN.md](PLAN.md) for the design and milestones, and `STRATEGY.md` for the incentive ideas. (`STRATEGY.md` and `SNODE_WALLET_PLAN.md` are the project's design documents, kept outside this repo.)
 
+**On a VPS?** Use the Debian/Ubuntu package in [`vps/`](vps/README.md) instead: a systemd
+service with the relay, ledger node and mining gateway on remote Monero nodes (with
+automatic failover), no wallet, and the `xmr-snode` command (`prepare-registration`,
+`status`, `sn-status`). On an Umbrel, use the app in [`umbrel/`](umbrel/README.md).
+
 > **Stagenet by default.** Stagenet coins have no value. Not yet reviewed for mainnet funds.
 
 ## Requirements

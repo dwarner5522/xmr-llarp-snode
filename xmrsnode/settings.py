@@ -96,6 +96,7 @@ DEFAULT_SETTINGS = {
     # P2Pool's monerod as host:port (full RPC); empty: the node the wallet uses
     "gateway_monerod": "",
     "gateway_zmq_port": 18083,  # that monerod's --zmq-pub port
+    "gateway_remote_nodes": [],  # instead: public nodes, host:rpc_port:zmq_port (P2Pool fails over)
     "gateway_light_mode": False,  # P2Pool checks hashes with 256 MB instead of 2 GB (slower)
     "gateway_rotate_seconds": 20,  # how often the payout wallet may change
     # access parameters (SNODE_WALLET_PLAN.md Section 5). From G2 the ledger's values

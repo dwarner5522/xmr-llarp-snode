@@ -175,15 +175,31 @@ class Gateway:
             return split_hostport(self.s["gateway_monerod"], self.s["daemon_host"])
         return self.s["daemon_host"], self.s.daemon_port()
 
+    def remote_nodes(self):
+        """gateway_remote_nodes: public nodes with RPC and a ZMQ feed (the VPS package), or []."""
+        from .remotes import parse
+
+        return [parse(e) for e in self.s["gateway_remote_nodes"] or []]
+
     def problems(self):
         """Why the gateway can't start, or []."""
         s, out = self.s, []
-        host, port = self.monerod()
         if not os.access(s["p2pool"], os.X_OK):
             out.append(f"p2pool not found: {s['p2pool']} (build it with p2pool/build.sh)")
         side = s["gateway_sidechain"]
         if side not in SIDECHAINS and not Path(side).expanduser().is_file():
             out.append(f"gateway_sidechain must be one of {', '.join(SIDECHAINS)} or a sidechain config file")
+        if s["gateway_remote_nodes"]:
+            # remote nodes: P2Pool fails over between them; at least one must answer now
+            from .remotes import check
+
+            nodes = [n for n in self.remote_nodes() if n["zmq"]]
+            if not nodes:
+                return out + ["none of the remote nodes has a ZMQ feed (P2Pool needs host:rpc_port:zmq_port)"]
+            if not any((c := check(n, s["network"]))["ok"] and c["zmq"] for n in nodes):
+                out.append("none of the remote nodes with a ZMQ feed is reachable and synced right now")
+            return out
+        host, port = self.monerod()
         if not is_local(host):
             out.append("P2Pool needs a Monero node on this machine or network (it can't use a remote public node)")
         rpc = MoneroRpc(host, port, login=s["daemon_login"], use_ssl=False, timeout=15)
@@ -249,12 +265,22 @@ class Gateway:
 
     def p2pool_command(self, wallet):
         s = self.s
-        host, port = self.monerod()
-        cmd = [s["p2pool"], "--host", host, "--rpc-port", str(port),
-               "--zmq-port", str(s["gateway_zmq_port"]), "--wallet", wallet,
+        remotes = [n for n in self.remote_nodes() if n["zmq"]]
+        if remotes:
+            # each --host takes the --rpc-port/--zmq-port after it; P2Pool switches between
+            # them when one stops answering (restricted RPC is enough for it)
+            cmd = [s["p2pool"]]
+            for n in remotes:
+                cmd += ["--host", n["host"], "--rpc-port", str(n["rpc"]), "--zmq-port", str(n["zmq"])]
+                if n["ssl"]:
+                    cmd.append("--rpc-ssl")
+        else:
+            host, port = self.monerod()
+            cmd = [s["p2pool"], "--host", host, "--rpc-port", str(port), "--zmq-port", str(s["gateway_zmq_port"])]
+        cmd += ["--wallet", wallet,
                "--stratum", s["gateway_p2pool_stratum"], "--data-dir", str(self.home) + "/",
                "--data-api", str(self.api_dir), "--local-api", "--no-upnp", "--loglevel", "2"]
-        if s["daemon_login"]:
+        if s["daemon_login"] and not remotes:
             cmd += ["--rpc-login", s["daemon_login"]]
         side = s["gateway_sidechain"]
         if side == "mini":

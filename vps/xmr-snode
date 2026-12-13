@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""xmr-snode: run and check an XMR LLARP service node on a VPS.
+
+Talks to the xmr-llarp-snode service (systemd) over its control socket. Run it as root
+(sudo) or as a member of the xmr-llarp-snode group.
+
+  xmr-snode status                    everything at a glance (the default)
+  xmr-snode prepare-registration      make the registration line for your XMR LLARP Wallet
+  xmr-snode sn-status                 this snode on the ledger: stake, contributors, payouts
+  xmr-snode ledger join|create|info|genesis|share
+  xmr-snode nodes [check|add|remove|use|reset]   the remote Monero nodes
+  xmr-snode gateway on|off|status     the mining gateway (P2Pool + stratum proxy + leases)
+  xmr-snode router restart|public-ip|bootstrap|on|off
+  xmr-snode logs [name] [-f]          service, router, ledger, cometbft, checker, gateway, p2pool, leases
+  xmr-snode deregister                take this snode off the ledger (stakes unlock after the cooldown)
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import socket
+import sys
+import time
+from decimal import Decimal, InvalidOperation
+
+SOCKET = os.environ.get("XMR_SOCKET", "/var/lib/xmr-llarp-snode/run/ctl.sock")
+ATOMIC = Decimal(10) ** 12
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(code, text):
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def good(t):
+    return c("32", t)
+
+
+def bad(t):
+    return c("31", t)
+
+
+def dim(t):
+    return c("2", t)
+
+
+def bold(t):
+    return c("1", t)
+
+
+class Failed(Exception):
+    pass
+
+
+class UnixConn(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def call(method, path, body=None, timeout=120):
+    conn = UnixConn(SOCKET, timeout)
+    try:
+        conn.request(method, path, body=json.dumps(body or {}), headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = json.loads(resp.read() or b"{}")
+    except FileNotFoundError:
+        raise Failed("the xmr-llarp-snode service isn't running: sudo systemctl start xmr-llarp-snode") from None
+    except PermissionError:
+        raise Failed("permission denied: run with sudo, or join the group: sudo usermod -aG xmr-llarp-snode $USER "
+                     "(then log in again)") from None
+    except (ConnectionError, socket.timeout, OSError) as e:
+        raise Failed(f"can't reach the service at {SOCKET}: {e}") from None
+    finally:
+        conn.close()
+    if resp.status != 200:
+        raise Failed(data.get("error") or f"HTTP {resp.status}")
+    return data
+
+
+def xmr(atomic):
+    if atomic is None:
+        return "?"
+    s = f"{Decimal(atomic) / ATOMIC:.12f}".rstrip("0").rstrip(".")
+    return f"{s} XMR"
+
+
+def ago(ts):
+    if not ts:
+        return ""
+    d = int(time.time() - ts)
+    return f"{d}s ago" if d < 120 else f"{d // 60}m ago" if d < 7200 else f"{d // 3600}h ago"
+
+
+def row(label, value):
+    print(f"  {label:<22}{value}")
+
+
+# ---------------------------------------------------------------- status
+
+
+def cmd_status(a):
+    st = call("GET", "/api/status")
+    if a.json:
+        print(json.dumps(st, indent=2))
+        return
+    m, r, g, gw = st["monero"], st["router"], st["ledger"], st["gateway"]
+    print(bold(f"XMR LLARP Snode {st['version']}") + f"  ({st['network']})\n")
+
+    print(bold("Monero node (remote)"))
+    chk = m["check"] or {}
+    if m["current"] and chk.get("ok"):
+        row("in use", f"{m['current']}  {good('ok')}  height {chk.get('height')}, {chk.get('ms')} ms")
+    elif m["current"]:
+        row("in use", f"{m['current']}  {bad(chk.get('problem') or 'not checked yet')}")
+    else:
+        row("in use", bad(m["error"] or "none yet (checking the list)"))
+    row("list", f"{m['healthy']} of {m['listed']} healthy  " + dim("(xmr-snode nodes)"))
+
+    print(bold("\nRouter (llarpd relay)"))
+    row("state", good(f"running, up {r['uptime']}") if r["running"] else bad(r["error"] or "stopped"))
+    row("snode address", r["address"] or dim("made at first start"))
+    row("public address", f"{r['public_ip'] or '?'}:{r['public_port']} UDP")
+    row("follows the ledger", "yes" if r["enforced"] else "no")
+
+    print(bold("\nLedger node (CometBFT)"))
+    node = g["node"]
+    if not g["local"]:
+        row("state", bad("not set up: xmr-snode ledger join (or create)"))
+    elif node:
+        sync = "catching up" if node["catching_up"] else good("synced")
+        row("state", f"{sync}, height {node['height']}" + (", validator" if node["validator"] else ""))
+        row("chain", node["chain_id"])
+    else:
+        row("state", bad(g["error"] or "starting"))
+    if g["node_id"] and r["public_ip"]:
+        row("peer address", f"{g['node_id']}@{r['public_ip']}:{g['p2p_port']}")
+    if g["rpc_shared"] and r["public_ip"]:
+        row("RPC for clients", f"http://{r['public_ip']}:{g['rpc_port']}")
+
+    print(bold("\nThis snode"))
+    sn_summary(g)
+
+    print(bold("\nMining gateway"))
+    if not gw["on"]:
+        row("state", dim("off (xmr-snode gateway on)"))
+    else:
+        row("state", good("running") if gw["running"] else bad(gw["error"] or "starting"))
+        if gw["running"]:
+            row("clients", f"{gw['clients']} mining, {gw['accepted']} pseudo-shares, {gw['leases_issued']} leases")
+            if gw["wallet"]:
+                row("mining to", gw["wallet"][:12] + "…" + gw["wallet"][-6:])
+        if gw["lease_problem"]:
+            row("leases", bad(gw["lease_problem"]))
+
+    print(bold("\nOpen these ports in the firewall"))
+    for p in st["ports"]:
+        print(f"  {p}")
+
+
+def sn_summary(g):
+    sn = g["snode"]
+    if sn:
+        colour = good if sn["status"] == "active" else bad
+        row("registration", colour(sn["status"]) + f", stake {xmr(sn['total'])} of {xmr(sn['required'])}")
+        if sn.get("lease_key"):
+            row("gateway on ledger", "yes")
+    elif g["prepared"]:
+        row("registration", "prepared, waiting for your wallet to send it")
+    else:
+        row("registration", "not registered: xmr-snode prepare-registration")
+
+
+def cmd_sn_status(a):
+    st = call("GET", "/api/status")
+    g, r = st["ledger"], st["router"]
+    sn = g["snode"]
+    if a.json:
+        print(json.dumps(sn, indent=2))
+        return
+    print(bold("Service node ") + (r["address"] or "?"))
+    row("public key", r["pubkey"] or "?")
+    if not sn:
+        sn_summary(g)
+        if g["prepared"]:
+            print(f"\nThe prepared line (paste it into your XMR LLARP Wallet):\n{g['prepared']}")
+        return
+    params = (g["params"] or {}).get("params") or {}
+    colour = good if sn["status"] == "active" else bad
+    row("status", colour(sn["status"]))
+    row("registered at", f"ledger height {sn['registered_height']}")
+    if sn.get("active_since"):
+        row("active since", f"ledger height {sn['active_since']}")
+    row("stake", f"{xmr(sn['total'])} of {xmr(sn['required'])}" + (f", {sn['open_spots']} open spots"
+                                                                      if sn.get("open_spots") else ""))
+    row("operator", sn["operator"])
+    row("operator fee", f"{sn['fee_bps'] / 100:g}%")
+    row("validator", "yes" if sn.get("validator") else "no")
+    row("mining gateway", "yes (lease key published)" if sn.get("lease_key") else "no")
+    if sn.get("last_paid_epoch") is not None:
+        row("last payee epoch", sn["last_paid_epoch"])
+    payees = g["payees"] or {}
+    if any(p["snode"] == r["pubkey"] for p in payees.get("payees") or []):
+        row("this epoch", good(f"a payee in epoch {payees['epoch']}"))
+    print(bold("\n  Contributors"))
+    for ctb in sn["contributions"]:
+        who = "operator" if ctb["address"] == sn["operator"] else "contributor"
+        print(f"    {xmr(ctb['amount']):>18}  {who:<12}{ctb['address'][:12]}…{ctb['address'][-6:]}")
+    for res in sn.get("reserved") or []:
+        print(f"    {xmr(res.get('amount')):>18}  {'reserved':<12}{res['address'][:12]}…{res['address'][-6:]}")
+    if params:
+        print(dim(f"\n  epochs of {params['epoch_blocks']} blocks, {params['payees_per_epoch']} payees each, "
+                  f"stake {xmr(params['stake_required'])}"))
+
+
+# ---------------------------------------------------------------- registration
+
+
+def ask(prompt, default=None, check=None):
+    while True:
+        text = input(f"{prompt}{f' [{default}]' if default is not None else ''}: ").strip()
+        if not text and default is not None:
+            text = str(default)
+        if not text:
+            continue
+        if check:
+            problem = check(text)
+            if problem:
+                print(bad(f"  {problem}"))
+                continue
+        return text
+
+
+def is_amount(text):
+    try:
+        return None if Decimal(text) > 0 else "must be more than 0"
+    except InvalidOperation:
+        return "a number of XMR, e.g. 12.5"
+
+
+def is_percent(text):
+    try:
+        return None if 0 <= Decimal(text) <= 100 else "between 0 and 100"
+    except InvalidOperation:
+        return "a percentage, e.g. 5"
+
+
+def is_address(text):
+    return None if len(text) in (95, 106) and text[0] in "4589A" else "a Monero primary address (95 characters)"
+
+
+def cmd_prepare(a):
+    """Oxen's prepare_registration: sign the registration with the snode's key; the
+    operator's wallet adds the stake proof and sends it."""
+    st = call("GET", "/api/status")
+    g, r = st["ledger"], st["router"]
+    if not r["pubkey"]:
+        raise Failed("the router hasn't made the snode key yet: wait for it to start (xmr-snode status)")
+    if g["snode"]:
+        raise Failed(f"this snode is already on the ledger ({g['snode']['status']}): xmr-snode sn-status")
+    params = (g["params"] or {}).get("params")
+    if not params:
+        raise Failed("the ledger node isn't answering yet: join a ledger first (xmr-snode ledger join) and let it sync")
+    required = Decimal(params["stake_required"]) / ATOMIC
+    op_min = Decimal(g["params"].get("operator_min") or params["stake_required"] * params["operator_min_bps"] // 10000) / ATOMIC
+    interactive = not (a.operator and a.stake)
+    if interactive:
+        print(bold("Register this service node"))
+        print(f"  snode {r['address']}")
+        print(f"  The ledger asks for {required:g} XMR in all; the operator puts in at least {op_min:g} XMR.")
+        print("  The stake stays in your XMR LLARP Wallet: the wallet proves it holds it (a reserve proof).\n")
+    operator = a.operator or ask("Operator's primary address (from your XMR LLARP Wallet)", check=is_address)
+    stake = a.stake or ask("Operator's stake in XMR", default=f"{required:g}", check=is_amount)
+    if Decimal(stake) < op_min:
+        raise Failed(f"the operator's stake must be at least {op_min:g} XMR")
+    reserves = []
+    for rs in a.reserve or []:
+        addr, _, amt = rs.partition("=")
+        reserves.append({"address": addr, "amount": amt})
+    fee = a.fee
+    if interactive and Decimal(stake) < required:
+        fee = fee if fee is not None else ask("Operator fee, % of each payout", default="0", check=is_percent)
+        while ask("Reserve a spot for a contributor? (y/n)", default="n").lower().startswith("y"):
+            reserves.append({"address": ask("  contributor's address", check=is_address),
+                             "amount": ask("  their stake in XMR", check=is_amount)})
+    fee = fee if fee is not None else "0"
+    if is_percent(fee):
+        raise Failed(f"fee: {is_percent(fee)}")
+    res = call("POST", "/api/prepare", {"operator": operator, "amount": stake, "fee": fee, "reserves": reserves,
+                                        "expiry_days": a.expiry_days})
+    if a.quiet:
+        print(res["line"])
+        return
+    print(bold("\nRegistration prepared.") + " In your XMR LLARP Wallet: Service Nodes → Register, and paste:\n")
+    print(res["line"])
+    print(dim(f"\nIt expires in {a.expiry_days:g} days. Check afterwards with: xmr-snode sn-status"))
+
+
+def cmd_deregister(a):
+    st = call("GET", "/api/status")
+    if not st["ledger"]["snode"]:
+        raise Failed("this snode isn't on the ledger")
+    if not a.yes:
+        print("Deregistering takes this snode off the ledger: it stops being paid, and its stakes "
+              "unlock after the cooldown.")
+        if ask("Type 'deregister' to go ahead", default="no") != "deregister":
+            raise Failed("not deregistered")
+    print(call("POST", "/api/deregister")["output"])
+
+
+# ---------------------------------------------------------------- ledger
+
+
+def cmd_ledger(a):
+    if a.action == "info":
+        st = call("GET", "/api/status")
+        g, r = st["ledger"], st["router"]
+        row("chain", g["chain_id"])
+        row("node", json.dumps(g["node"]) if g["node"] else (g["error"] or "not running"))
+        row("node id", g["node_id"] or "?")
+        if g["node_id"] and r["public_ip"]:
+            row("peer address", f"{g['node_id']}@{r['public_ip']}:{g['p2p_port']}  " + dim("(give this to other snodes)"))
+        row("RPC shared", "yes" if g["rpc_shared"] else "no (127.0.0.1 only)")
+    elif a.action == "genesis":
+        out = json.dumps(call("GET", "/api/genesis"), indent=2)
+        if a.file:
+            with open(a.file, "w") as f:
+                f.write(out + "\n")
+            print(f"wrote {a.file}")
+        else:
+            print(out)
+    elif a.action == "join":
+        if not a.genesis or not a.peer:
+            raise Failed("xmr-snode ledger join --genesis genesis.json --peer <node id>@<host>:26666 [--peer …]")
+        with open(a.genesis) as f:
+            genesis = f.read()
+        call("POST", "/api/ledger/join", {"genesis": genesis, "peers": ",".join(a.peer)}, timeout=300)
+        print("Joined. The ledger node is catching up: xmr-snode status")
+    elif a.action == "create":
+        if not a.yes:
+            print("This starts a NEW ledger with this snode as its first validator. To be part of an "
+                  "existing network, use `xmr-snode ledger join` instead.")
+            if ask("Type 'create' to go ahead", default="no") != "create":
+                raise Failed("nothing created")
+        call("POST", "/api/ledger/create", {"stake": a.stake, "epoch_blocks": a.epoch_blocks, "payees": a.payees,
+                                            "min_validators": a.min_validators}, timeout=300)
+        print("Created. Share its genesis (xmr-snode ledger genesis) and peer address (xmr-snode ledger info).")
+    elif a.action == "share":
+        if a.value not in ("on", "off"):
+            raise Failed("xmr-snode ledger share on|off")
+        call("POST", "/api/ledger/share", {"on": a.value == "on"})
+        print(f"ledger RPC {'open to everyone (clients and wallets use it)' if a.value == 'on' else 'on 127.0.0.1 only'}")
+    elif a.action == "restart":
+        call("POST", "/api/ledger/restart")
+        print("restarting the ledger node")
+
+
+# ---------------------------------------------------------------- remote nodes
+
+
+def cmd_nodes(a):
+    if a.action in ("add", "remove", "use"):
+        if not a.node:
+            raise Failed(f"xmr-snode nodes {a.action} <host:rpc_port[:zmq_port]>")
+        res = call("POST", "/api/nodes", {"action": a.action, "node": a.node})
+        print({"add": f"added {a.node}", "remove": f"removed {a.node}", "use": f"now using {res.get('node')}"}[a.action])
+        return
+    if a.action == "reset":
+        call("POST", "/api/nodes", {"action": "reset"})
+        print("back to the default node list")
+        return
+    if a.action == "check":
+        print("checking every node…")
+        call("POST", "/api/nodes", {"action": "check"}, timeout=180)
+    res = call("GET", "/api/nodes")
+    if a.json:
+        print(json.dumps(res, indent=2))
+        return
+    print(bold("Remote Monero nodes") + dim(" (custom list)" if res["custom"] else " (default list)"))
+    print(dim("  ZMQ: P2Pool can use the node (the mining gateway). ● in use by the ledger\n"))
+    for n in res["nodes"]:
+        mark = good("●") if n["key"] == res["current"] else " "
+        if n.get("ok"):
+            health = good("ok") + f"  {n.get('ms')} ms, height {n.get('height')}"
+        elif n.get("checked"):
+            health = bad(n.get("problem") or "down")
+        else:
+            health = dim("not checked yet")
+        z = "" if n.get("zmq") is None else (good("  ZMQ") if n["zmq"] else bad("  ZMQ closed"))
+        print(f" {mark} {n['entry']:<38}{health}{z}  {dim(ago(n.get('checked')))}")
+
+
+# ---------------------------------------------------------------- gateway, router, logs
+
+
+def cmd_gateway(a):
+    if a.action in ("on", "off"):
+        call("POST", "/api/gateway", {"on": a.action == "on"})
+        print("mining gateway turned " + a.action + (": it starts within a minute (xmr-snode gateway)"
+                                                     if a.action == "on" else ""))
+        return
+    gw = call("GET", "/api/status")["gateway"]
+    if a.json:
+        print(json.dumps(gw, indent=2))
+        return
+    row("state", ("on, " + ("running" if gw["running"] else f"not running: {gw['error'] or 'starting'}"))
+        if gw["on"] else "off")
+    row("clients reach it at", gw["address"] or "?")
+    row("mining", f"{gw['clients']} clients, {gw['accepted']} pseudo-shares, {gw['leases_issued']} leases issued")
+    row("paying now", gw["wallet"] or "-")
+    row("lease service", "running" if gw["leases_running"] else "stopped")
+    row("P2Pool's nodes", ", ".join(gw["monero_nodes"]) or "none with ZMQ")
+
+
+def cmd_router(a):
+    if a.action in ("on", "off"):
+        call("POST", "/api/router", {"on": a.action == "on"})
+        print(f"router turned {a.action}")
+    elif a.action == "restart":
+        call("POST", "/api/router/restart")
+        print("restarting llarpd")
+    elif a.action == "public-ip":
+        if not a.value:
+            raise Failed("xmr-snode router public-ip <ip>|auto [--port N]")
+        call("POST", "/api/router/public", {"ip": a.value, "port": a.port})
+        print("set; llarpd restarts with it")
+    elif a.action == "bootstrap":
+        data = base64.b64decode(call("GET", "/api/bootstrap")["base64"])
+        out = a.value or "xmr-llarp-snode.signed"
+        with open(out, "wb") as f:
+            f.write(data)
+        print(f"wrote {out}: XMR LLARP Clients choose it as their bootstrap file")
+    elif a.action == "enforce":
+        if a.value not in ("on", "off"):
+            raise Failed("xmr-snode router enforce on|off")
+        call("POST", "/api/enforce", {"on": a.value == "on"})
+        print(f"following the ledger's snode list: {a.value}")
+
+
+def cmd_logs(a):
+    def get():
+        return call("GET", "/api/log", {"name": a.name, "bytes": 256 * 1024})["text"]
+
+    text = get()
+    lines = text.splitlines()
+    print("\n".join(lines[-a.lines:]))
+    if not a.follow:
+        return
+    seen = text
+    try:
+        while True:
+            time.sleep(2)
+            now = get()
+            if now == seen:
+                continue
+            # print what's new (the tail may have moved on)
+            tail = seen[-2000:]
+            idx = now.rfind(tail) if tail else -1
+            new = now[idx + len(tail):] if idx >= 0 else now
+            if new.strip():
+                print(new.rstrip("\n").lstrip("\n"))
+            seen = now
+    except KeyboardInterrupt:
+        pass
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="xmr-snode", description="Run and check an XMR LLARP service node.")
+    sub = ap.add_subparsers(dest="cmd", metavar="command")
+
+    s = sub.add_parser("status", help="everything at a glance")
+    s.add_argument("--json", action="store_true")
+
+    for name in ("prepare-registration", "prepare_registration", "register"):
+        s = sub.add_parser(name, help="make the registration line for your XMR LLARP Wallet"
+                           if name == "prepare-registration" else argparse.SUPPRESS)
+        s.add_argument("--operator", help="the operator's primary address")
+        s.add_argument("--stake", help="the operator's stake in XMR")
+        s.add_argument("--fee", help="operator fee, percent of each payout")
+        s.add_argument("--reserve", action="append", metavar="ADDRESS=XMR", help="a reserved spot (repeatable)")
+        s.add_argument("--expiry-days", type=float, default=13)
+        s.add_argument("--quiet", action="store_true", help="print only the line")
+
+    for name in ("sn-status", "print-sn-status", "print_sn_status"):
+        s = sub.add_parser(name, help="this snode on the ledger" if name == "sn-status" else argparse.SUPPRESS)
+        s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("ledger", help="the ledger node: join, create, info, genesis, share, restart")
+    s.add_argument("action", choices=["info", "join", "create", "genesis", "share", "restart"])
+    s.add_argument("value", nargs="?", help="share: on|off")
+    s.add_argument("--genesis", help="join: the ledger's genesis.json")
+    s.add_argument("--peer", action="append", help="join: <node id>@<host>:<port> (repeatable)")
+    s.add_argument("--file", help="genesis: write it here")
+    s.add_argument("--stake", default="50", help="create: XMR each snode stakes")
+    s.add_argument("--epoch-blocks", type=int, default=20)
+    s.add_argument("--payees", type=int, default=3)
+    s.add_argument("--min-validators", type=int, default=4)
+    s.add_argument("--yes", action="store_true")
+
+    s = sub.add_parser("nodes", help="the remote Monero nodes: list, check, add, remove, use, reset")
+    s.add_argument("action", nargs="?", default="list", choices=["list", "check", "add", "remove", "use", "reset"])
+    s.add_argument("node", nargs="?", help="host:rpc_port[:zmq_port] (https://… for TLS)")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("gateway", help="the mining gateway: on, off, status")
+    s.add_argument("action", nargs="?", default="status", choices=["on", "off", "status"])
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("router", help="llarpd: restart, on, off, public-ip, bootstrap, enforce")
+    s.add_argument("action", choices=["restart", "on", "off", "public-ip", "bootstrap", "enforce"])
+    s.add_argument("value", nargs="?", help="public-ip: <ip>|auto; bootstrap: output file; enforce: on|off")
+    s.add_argument("--port", type=int, help="public-ip: the UDP port")
+
+    s = sub.add_parser("logs", help="show a log")
+    s.add_argument("name", nargs="?", default="service",
+                   choices=["service", "router", "ledger", "cometbft", "checker", "gateway", "p2pool", "leases"])
+    s.add_argument("-n", "--lines", type=int, default=60)
+    s.add_argument("-f", "--follow", action="store_true")
+
+    s = sub.add_parser("deregister", help="take this snode off the ledger")
+    s.add_argument("--yes", action="store_true")
+
+    a = ap.parse_args()
+    cmd = a.cmd or "status"
+    if cmd == "status" and not a.cmd:
+        a.json = False
+    handlers = {"status": cmd_status, "prepare-registration": cmd_prepare, "prepare_registration": cmd_prepare,
+                "register": cmd_prepare, "sn-status": cmd_sn_status, "print-sn-status": cmd_sn_status,
+                "print_sn_status": cmd_sn_status, "ledger": cmd_ledger, "nodes": cmd_nodes, "gateway": cmd_gateway,
+                "router": cmd_router, "logs": cmd_logs, "deregister": cmd_deregister}
+    try:
+        handlers[cmd](a)
+    except Failed as e:
+        print(bad(f"error: {e}"), file=sys.stderr)
+        sys.exit(1)
+    except (KeyboardInterrupt, EOFError):
+        print()
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
