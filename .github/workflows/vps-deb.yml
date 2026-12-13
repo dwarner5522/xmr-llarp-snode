@@ -69,7 +69,14 @@ jobs:
           docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euxc '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -q
+            # Ubuntu: ufw present (inactive), so the install must add the relay and ledger rules
+            case "${{ matrix.image }}" in ubuntu:*) apt-get install -y -q ufw ;; esac
             apt-get install -y -q /dist/*.deb
+            if command -v ufw >/dev/null; then
+              ufw show added | tee /tmp/ufw.txt
+              for p in 1090/udp 26666/tcp 26667/tcp; do grep -q "allow $p" /tmp/ufw.txt; done
+            fi
+            xmr-snode firewall show
             for b in llarpd p2pool cometbft llarp-ledgerd monero-wallet-rpc; do
               ! ldd /usr/lib/xmr-llarp-snode/bin/$b 2>&1 | grep "not found"
             done
@@ -94,6 +101,8 @@ jobs:
             xmr-snode status
             xmr-snode nodes
             xmr-snode status --json | python3 -c "import json,sys; m=json.load(sys.stdin)[\"monero\"]; assert m[\"current\"] and m[\"healthy\"] > 0, m"
+            apt-get remove -y -q xmr-llarp-snode
+            if command -v ufw >/dev/null; then ! ufw show added | grep -E "1090/udp|2666[67]/tcp"; fi
           '
 
   release:

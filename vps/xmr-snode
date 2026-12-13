@@ -471,6 +471,13 @@ def cmd_logs(a):
         pass
 
 
+def cmd_firewall(a):
+    script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "firewall.sh")
+    if not os.path.exists(script):
+        raise Failed(f"{script} is missing")
+    os.execv("/bin/sh", ["/bin/sh", script, a.action])
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -527,6 +534,9 @@ def main():
     s.add_argument("-n", "--lines", type=int, default=60)
     s.add_argument("-f", "--follow", action="store_true")
 
+    s = sub.add_parser("firewall", help="open the relay and ledger ports in ufw/firewalld/iptables (sudo)")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "open", "close"])
+
     s = sub.add_parser("deregister", help="take this snode off the ledger")
     s.add_argument("--yes", action="store_true")
 
@@ -537,7 +547,8 @@ def main():
     handlers = {"status": cmd_status, "prepare-registration": cmd_prepare, "prepare_registration": cmd_prepare,
                 "register": cmd_prepare, "sn-status": cmd_sn_status, "print-sn-status": cmd_sn_status,
                 "print_sn_status": cmd_sn_status, "ledger": cmd_ledger, "nodes": cmd_nodes, "gateway": cmd_gateway,
-                "router": cmd_router, "logs": cmd_logs, "deregister": cmd_deregister}
+                "router": cmd_router, "logs": cmd_logs, "deregister": cmd_deregister,
+                "firewall": cmd_firewall}
     try:
         handlers[cmd](a)
     except Failed as e:

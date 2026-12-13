@@ -15,3 +15,8 @@
 
 # How often to check the remote Monero nodes, in seconds
 #NODE_CHECK_SECONDS=60
+
+# The install opens UDP $LLARP_PORT, TCP 26666 and TCP 26667 in ufw, firewalld or saved
+# iptables rules, and removing the package closes them. "no" leaves the firewall alone.
+# By hand: sudo xmr-snode firewall show|open|close
+#OPEN_FIREWALL=yes

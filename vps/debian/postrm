@@ -3,6 +3,26 @@ set -e
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
+# take the ports back out of the firewall (the script itself is gone by now, so inline)
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    port=1090
+    [ -r /etc/default/xmr-llarp-snode ] && port=$(. /etc/default/xmr-llarp-snode; echo "${LLARP_PORT:-1090}")
+    if command -v ufw >/dev/null 2>&1; then
+        for p in "$port/udp" 26666/tcp 26667/tcp; do ufw delete allow "$p" >/dev/null 2>&1 || true; done
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for p in "$port/udp" 26666/tcp 26667/tcp; do firewall-cmd --quiet --permanent --remove-port="$p" 2>/dev/null || true; done
+        firewall-cmd --quiet --reload 2>/dev/null || true
+    elif command -v iptables >/dev/null 2>&1 && [ -f /etc/iptables/rules.v4 ]; then
+        found=
+        for r in "$port/udp" 26666/tcp 26667/tcp; do
+            while iptables -D INPUT -p "${r#*/}" --dport "${r%/*}" -m comment --comment xmr-llarp-snode -j ACCEPT 2>/dev/null; do found=1; done
+        done
+        if [ -n "$found" ]; then
+            if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1 || true
+            else iptables-save > /etc/iptables/rules.v4 || true; fi
+        fi
+    fi
+fi
 # purge removes the snode's data: its identity key and the ledger node's state
 if [ "$1" = purge ]; then
     rm -rf /var/lib/xmr-llarp-snode

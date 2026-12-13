@@ -57,7 +57,7 @@ fi
 cp -r "$repo/xmrsnode" "$app/xmrsnode"
 cp -r "$repo/bootstrap" "$app/bootstrap"
 find "$app" -name __pycache__ -prune -exec rm -rf {} +
-install -m 755 "$here/xmr_vps_node.py" "$here/xmr-snode" "$app/vps/"
+install -m 755 "$here/xmr_vps_node.py" "$here/xmr-snode" "$here/debian/firewall.sh" "$app/vps/"
 cat > "$root/usr/bin/xmr-snode" <<'EOF'
 #!/bin/sh
 exec /usr/bin/python3 /usr/lib/xmr-llarp-snode/vps/xmr-snode "$@"

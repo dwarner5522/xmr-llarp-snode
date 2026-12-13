@@ -30,20 +30,29 @@ staked and paid from your **XMR LLARP Wallet**; your stake never leaves it.
 ## Install
 
 ```sh
-wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.1/xmr-llarp-snode_0.1.1_amd64.deb
-sudo apt install ./xmr-llarp-snode_0.1.1_amd64.deb
+wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.2/xmr-llarp-snode_0.1.2_amd64.deb
+sudo apt install ./xmr-llarp-snode_0.1.2_amd64.deb
 ```
 
 (`arm64` for ARM servers.) The service starts at once and at every boot. The user who ran
 `sudo` joins the `xmr-llarp-snode` group, so after logging in again `xmr-snode` works
 without `sudo`.
 
-Open the firewall, for example with ufw:
+The install also opens the relay and ledger ports in the server's firewall: UDP 1090
+(llarpd), TCP 26666 (ledger P2P) and TCP 26667 (ledger RPC). It uses ufw if it is installed
+(the rules are added even while ufw is off, so they're there when you turn it on), else
+firewalld if it is running, else iptables rules saved in `/etc/iptables/rules.v4` (as on
+Oracle Cloud's Ubuntu images). It never turns a firewall on. Removing the package takes the
+rules out again; `OPEN_FIREWALL=no` in `/etc/default/xmr-llarp-snode` skips this.
 
 ```sh
-sudo ufw allow 1090/udp && sudo ufw allow 26666/tcp && sudo ufw allow 26667/tcp
-sudo ufw allow 3346/tcp     # with the mining gateway
+sudo xmr-snode firewall show     # what's open
+sudo xmr-snode firewall open     # open them again (e.g. after changing LLARP_PORT)
 ```
+
+A cloud provider's firewall (AWS security groups, Oracle security lists, Hetzner/Vultr/
+DigitalOcean cloud firewalls) sits outside the server: open the same ports there. TCP 3346 is
+needed too if you turn on the mining gateway; it is not opened automatically.
 
 ## Set up and register
 
@@ -127,5 +136,5 @@ pushed. By hand, with Docker:
 
 ```sh
 cd xmr-llarp-snode
-docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.1 --target out --output type=local,dest=dist .
+docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.2 --target out --output type=local,dest=dist .
 ```

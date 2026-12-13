@@ -12,6 +12,11 @@ if [ "$1" = configure ]; then
     if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
         adduser "$SUDO_USER" xmr-llarp-snode >/dev/null 2>&1 || true
     fi
+    # open the relay and ledger ports in ufw/firewalld/iptables: on a fresh install and on the
+    # upgrade from a version without this step (later upgrades leave the operator's rules alone)
+    if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.1.2; then
+        sh /usr/lib/xmr-llarp-snode/vps/firewall.sh open || true
+    fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null || true
         systemctl enable xmr-llarp-snode.service >/dev/null 2>&1 || true
@@ -30,7 +35,9 @@ XMR LLARP service node installed and started (systemd: xmr-llarp-snode).
   xmr-snode ledger join --genesis genesis.json --peer <node id>@<host>:26666
   xmr-snode prepare-registration   then paste the line into your XMR LLARP Wallet
 
-Open in the firewall: UDP 1090, TCP 26666, TCP 26667 (and TCP 3346 for a gateway).
+The server's firewall was opened for UDP 1090, TCP 26666 and TCP 26667 (see above;
+"sudo xmr-snode firewall show"). A cloud provider's firewall must be opened there too,
+and TCP 3346 if you turn on the mining gateway.
 Settings: /etc/default/xmr-llarp-snode. Data: /var/lib/xmr-llarp-snode.
 MSG
     fi
