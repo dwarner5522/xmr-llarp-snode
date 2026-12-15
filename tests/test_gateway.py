@@ -170,3 +170,23 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaseKeyRetryTests(unittest.TestCase):
+    """The watchdog republishes the lease key when it's gone from the ledger."""
+
+    def test_retries_and_throttles(self):
+        from unittest import mock
+        from xmrsnode.gateway import Gateway
+        from xmrsnode.settings import Settings
+        with tempfile.TemporaryDirectory() as d:
+            s = Settings()
+            s.values["gateway_home"] = d
+            g = Gateway(s)
+            results = ["publishing the lease key failed: ledger busy", None]
+            with mock.patch.object(Gateway, "publish_lease_key", side_effect=lambda: results.pop(0)) as pub:
+                self.assertEqual(g.ensure_lease_key(), ("publishing the lease key failed: ledger busy", True))
+                self.assertEqual(g.ensure_lease_key(), ("publishing the lease key failed: ledger busy", False))
+                self.assertEqual(pub.call_count, 1)  # throttled
+                self.assertEqual(g.ensure_lease_key(every=0), (None, True))
+                self.assertEqual(pub.call_count, 2)

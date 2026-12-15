@@ -349,6 +349,10 @@ def tick_gateway():
         if not all(ctl.gateway.pids().values()):
             ctl.gateway.start()
             log(f"mining gateway started: stratum proxy on {ctl.settings['gateway_listen']}")
+        else:
+            problem, changed = ctl.gateway.ensure_lease_key()
+            if changed:
+                log(f"gateway leases: {problem}" if problem else "gateway lease key is on the ledger: issuing leases")
         ok("gateway")
     except (GatewayError, LeaseError, LedgerError, llarp_core.LlarpError) as e:
         failed("gateway", e)

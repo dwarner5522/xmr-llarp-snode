@@ -46,7 +46,7 @@ from xmrsnode.settings import NETWORKS  # noqa: E402
 from xmrsnode.wallet import WalletError  # noqa: E402 - the ledger's proof checker
 
 ENV = os.environ.get
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 SOCKET_PATH = Path(ENV("XMR_SOCKET", str(DATA / "run" / "ctl.sock")))
 STATE_FILE = DATA / "vps.json"
 OUR_CONF_D = "45-vps.ini"
@@ -364,6 +364,10 @@ def tick_gateway():
         if not all(ctl.gateway.pids().values()):
             ctl.gateway.start()
             log(f"mining gateway started: stratum proxy on {ctl.settings['gateway_listen']}")
+        else:
+            problem, changed = ctl.gateway.ensure_lease_key()
+            if changed:
+                log(f"gateway leases: {problem}" if problem else "gateway lease key is on the ledger: issuing leases")
         ok("gateway")
     except (GatewayError, LeaseError, LedgerError, llarp_core.LlarpError, remotes.NodeError) as e:
         failed("gateway", e)

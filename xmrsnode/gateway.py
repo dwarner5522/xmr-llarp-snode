@@ -135,6 +135,21 @@ class Gateway:
             return "publishing the lease key failed: " + out.stderr.strip().removeprefix("llarp-ledgerd: ")
         return None
 
+    def ensure_lease_key(self, every=120):
+        """While the gateway runs: publish the lease key again if it isn't on the ledger (a
+        first try that failed, or the snode re-registered, which clears it). Checks at most
+        every `every` seconds. Returns (problem, changed)."""
+        state = read_json(self.state_file, {})
+        now = time.time()
+        if now - state.get("lease_checked", 0) < every:
+            return state.get("lease_problem"), False
+        problem = self.publish_lease_key()
+        state = read_json(self.state_file, {})
+        changed = problem != state.get("lease_problem")
+        state["lease_problem"], state["lease_checked"] = problem, now
+        write_json(self.state_file, state)
+        return problem, changed
+
     def withdraw_lease_key(self):
         """Take the lease key off the ledger, so clients stop choosing this snode as their
         gateway while it isn't running one. Returns a problem, or None."""
