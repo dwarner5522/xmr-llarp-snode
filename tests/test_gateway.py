@@ -190,3 +190,23 @@ class LeaseKeyRetryTests(unittest.TestCase):
                 self.assertEqual(pub.call_count, 1)  # throttled
                 self.assertEqual(g.ensure_lease_key(every=0), (None, True))
                 self.assertEqual(pub.call_count, 2)
+
+
+class ProblemsLocalNodeTests(unittest.TestCase):
+    """problems() with a local Monero node (the Umbrel app): no UnboundLocalError."""
+
+    def test_local_node_branch(self):
+        from unittest import mock
+        from xmrsnode import gateway
+        from xmrsnode.settings import Settings
+        s = Settings()
+        s.values["gateway_remote_nodes"] = []
+        g = gateway.Gateway(s)
+        with mock.patch.object(gateway.Gateway, "monerod", return_value=("127.0.0.1", 18081)), \
+                mock.patch.object(gateway, "check", return_value=(None, ["unreachable"])) as chk:
+            try:
+                out = g.problems()
+            except gateway.GatewayError:
+                out = []
+        self.assertTrue(chk.called)
+        self.assertIsInstance(out, list)

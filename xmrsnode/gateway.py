@@ -206,12 +206,14 @@ class Gateway:
             out.append(f"gateway_sidechain must be one of {', '.join(SIDECHAINS)} or a sidechain config file")
         if s["gateway_remote_nodes"]:
             # remote nodes: P2Pool fails over between them; at least one must answer now
-            from .remotes import check
+            # (under another name: importing it as `check` made `check` local to this whole
+            # function, so the local-node branch below failed with UnboundLocalError)
+            from .remotes import check as check_remote
 
             nodes = [n for n in self.remote_nodes() if n["zmq"]]
             if not nodes:
                 return out + ["none of the remote nodes has a ZMQ feed (P2Pool needs host:rpc_port:zmq_port)"]
-            if not any((c := check(n, s["network"]))["ok"] and c["zmq"] for n in nodes):
+            if not any((c := check_remote(n, s["network"]))["ok"] and c["zmq"] for n in nodes):
                 out.append("none of the remote nodes with a ZMQ feed is reachable and synced right now")
             return out
         host, port = self.monerod()

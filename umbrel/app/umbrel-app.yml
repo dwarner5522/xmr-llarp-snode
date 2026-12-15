@@ -5,7 +5,7 @@ storage:
   dataRoot: data
 category: networking
 name: XMR LLARP Snode
-version: "0.2.2"
+version: "0.2.3"
 tagline: Run an LLARP service node backed by Monero stakes
 description: >-
   Runs an XMR LLARP service node: a relay on the LLARP onion network, plus a node of the snode
@@ -34,9 +34,9 @@ description: >-
 
   Works on umbrelOS 1.0 and later and on Umbrel 0.5.4. It can run next to the LLARP app.
 releaseNotes: >-
-  The mining gateway now checks every 2 minutes that its lease key is on the ledger and publishes
-  it again if not (for example after the snode re-registers). Before, a missing key stayed
-  missing until the gateway restarted, and clients reported "the ledger has no mining gateways".
+  Fixes 0.2.2's gateway check, which failed every few seconds with a local Monero node
+  (UnboundLocalError in the log), so the lease key retry from 0.2.2 now runs: the gateway checks
+  every 2 minutes that its lease key is on the ledger and publishes it again if not.
 developer: dwarner5522
 website: https://github.com/dwarner5522/xmr-llarp-snode
 dependencies:
