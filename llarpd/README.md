@@ -1,11 +1,12 @@
 # llarpd, patched for the snode ledger (M6) and access leases (G3)
 
-It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus four patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
+It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus five patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
 
 - [`patches/0001-ledger-whitelist.patch`](patches/0001-ledger-whitelist.patch) (M6, about 95 lines): a relay built from this folder **uses only snodes the LLARP snode ledger lists**.
 - [`patches/0002-access-leases.patch`](patches/0002-access-leases.patch) (G3, about 1,200 lines, most of it the new `llarp/router/lease_gate.cpp`): **a client's paths need a current access lease**, except paths straight to a mining gateway. See [Access leases (G3)](#access-leases-g3).
 - [`patches/0003-lease-gateways.patch`](patches/0003-lease-gateways.patch) (G4, about 170 lines): a client option, `lease-gateway`, so that **without a lease only sessions to the gateway build paths**.
 - [`patches/0004-lease-free-rebuild.patch`](patches/0004-lease-free-rebuild.patch) (about 10 lines): **a gateway session whose path dies without a lease builds a fresh lease-free path**, instead of rebuilding the old one.
+- [`patches/0005-peer-address.patch`](patches/0005-peer-address.patch) (about 50 lines): a client option, `peer-address=<snode>=<ip[:port]>`, to **reach a snode at another address** than its router contact's, e.g. a snode on your own network when the home router can't loop back to its public address. Relays ignore it.
 
 ## The ledger whitelist (M6)
 

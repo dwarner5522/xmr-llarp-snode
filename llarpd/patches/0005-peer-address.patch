@@ -1,0 +1,121 @@
+XMR-LLARP: peer-address, reach a snode at another address (clients only)
+
+[network] peer-address=<snode>=<ip[:port]> makes a client dial that snode at the given
+address instead of the one in its router contact; without a port, the contact's port is
+kept. For a snode on the client's own network behind a home router that can't loop back
+to its own public address (NAT hairpinning): the XMR LLARP Client sets it for the snode
+whose ledger node it talks to on a LAN address. Relays ignore it.
+
+diff --git a/llarp/config/config.cpp b/llarp/config/config.cpp
+index c6a9dc25c..84188c72a 100644
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -430,6 +430,29 @@ namespace llarp
+             "crowded out by builds the edge would refuse. None given: any snode session.",
+         });
+ 
++    conf.defineOption<std::string>(
++        "network",
++        "peer-address",
++        ClientOnly,
++        MultiValue,
++        [this](std::string value) {
++          if (value.empty())
++            return;
++          const auto eq = value.find('=');
++          RouterID router;
++          if (eq == std::string::npos or not router.FromString(value.substr(0, eq)))
++            throw std::invalid_argument{"bad peer-address value (<snode>=<ip[:port]>): " + value};
++          // no port: keep the one in the snode's router contact
++          SockAddr addr{value.substr(eq + 1)};
++          m_peerAddresses[router] = addr;
++        },
++        Comment{
++            "XMR-LLARP: <snode>=<ip[:port]>: reach that snode at this address instead of the one",
++            "in its router contact (without a port: the contact's port), e.g. a snode on your own",
++            "network whose public address your home router can't loop back to. May be given",
++            "more than once.",
++        });
++
+     conf.defineOption<std::string>(
+         "network",
+         "keyfile",
+diff --git a/llarp/config/config.hpp b/llarp/config/config.hpp
+index c4f9336ca..8e9c1122f 100644
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -126,6 +126,9 @@ namespace llarp
+     fs::path m_leaseFile;
+     /// XMR-LLARP (G4): the mining gateways a lease-free client may reach (none: any)
+     std::set<RouterID> m_leaseGateways;
++    /// XMR-LLARP: where to reach given snodes instead of their contact's address (a
++    /// snode on the client's own network, when the home router can't loop back)
++    std::unordered_map<RouterID, SockAddr> m_peerAddresses;
+     std::string m_ifname;
+     IPRange m_ifaddr;
+ 
+diff --git a/llarp/link/server.cpp b/llarp/link/server.cpp
+index 287af7ad0..fc19bd668 100644
+--- a/llarp/link/server.cpp
++++ b/llarp/link/server.cpp
+@@ -263,6 +263,17 @@ namespace llarp
+     return false;
+   }
+ 
++  namespace
++  {
++    std::unordered_map<RouterID, SockAddr> g_PeerAddresses;
++  }
++
++  void
++  ILinkLayer::SetPeerAddresses(std::unordered_map<RouterID, SockAddr> addrs)
++  {
++    g_PeerAddresses = std::move(addrs);
++  }
++
+   bool
+   ILinkLayer::PickAddress(const RouterContact& rc, llarp::AddressInfo& picked) const
+   {
+@@ -272,6 +283,14 @@ namespace llarp
+       if (addr.dialect == OurDialect)
+       {
+         picked = addr;
++        if (auto itr = g_PeerAddresses.find(RouterID{rc.pubkey}); itr != g_PeerAddresses.end())
++        {
++          const auto port = picked.port;
++          picked.fromSockAddr(itr->second);
++          if (itr->second.getPort() == 0)
++            picked.port = port;
++          LogInfo("reaching ", RouterID{rc.pubkey}, " at ", picked.ToString(), " (peer-address)");
++        }
+         return true;
+       }
+     }
+diff --git a/llarp/link/server.hpp b/llarp/link/server.hpp
+index 482f7f8b3..b9aceeef6 100644
+--- a/llarp/link/server.hpp
++++ b/llarp/link/server.hpp
+@@ -129,6 +129,10 @@ namespace llarp
+     bool
+     PickAddress(const RouterContact& rc, AddressInfo& picked) const;
+ 
++    /// XMR-LLARP: dial these routers at these addresses instead of their contact's
++    static void
++    SetPeerAddresses(std::unordered_map<RouterID, SockAddr> addrs);
++
+     bool
+     TryEstablishTo(RouterContact rc);
+ 
+diff --git a/llarp/router/router.cpp b/llarp/router/router.cpp
+index 57c0a6e1f..943c44a86 100644
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -281,6 +281,8 @@ namespace llarp
+           {conf.network.m_leaseGateways.begin(), conf.network.m_leaseGateways.end()});
+     }
+     leaseGate = m_leaseGateImpl.get();
++    if (not m_isServiceNode)
++      ILinkLayer::SetPeerAddresses(conf.network.m_peerAddresses);
+ 
+     log::debug(logcat, "Initializing key manager");
+     if (not m_keyManager->initialize(conf, true, isSNode))
