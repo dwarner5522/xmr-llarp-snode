@@ -2,9 +2,10 @@
 // (SNODE_WALLET_PLAN.md Sections 2-3): snode registration and reserve-proof staking,
 // and the round-robin payee schedule. It holds no funds.
 //
-// v0 keeps state in memory and reports height 0 from Info, so CometBFT replays every
-// block on restart. Replay re-runs FinalizeBlock only, which never asks Monero anything,
-// so a restart doesn't depend on the Monero node.
+// State is held in memory and saved to disk now and then (persist.go). Info reports the
+// height it has, so on a restart CometBFT replays only the blocks after it. Replay re-runs
+// FinalizeBlock only, which never asks Monero anything, so a restart doesn't depend on the
+// Monero node.
 package app
 
 import (
@@ -41,6 +42,11 @@ type App struct {
 	committed *State
 	working   *State // FinalizeBlock's result, swapped in by Commit
 	watcher   *SpendWatcher
+
+	statePath   string // where the committed state is saved; empty: nowhere
+	saveEvery   time.Duration
+	lastSave    time.Time
+	savedHeight int64
 }
 
 func New(logger cmtlog.Logger, m Monero) *App {
@@ -76,11 +82,13 @@ func (a *App) ChainID() string {
 }
 
 func (a *App) Info(context.Context, *abcitypes.RequestInfo) (*abcitypes.ResponseInfo, error) {
-	return &abcitypes.ResponseInfo{
-		Data:            "llarp-ledgerd (monero)",
-		Version:         "0.1.0",
-		LastBlockHeight: 0, // in-memory state: ask CometBFT to replay from genesis
-	}, nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	res := &abcitypes.ResponseInfo{Data: "llarp-ledgerd (monero)", Version: "0.1.0"}
+	if a.committed.Height > 0 { // at 0 CometBFT starts from genesis (InitChain)
+		res.LastBlockHeight, res.LastBlockAppHash = a.committed.Height, a.committed.Hash()
+	}
+	return res, nil
 }
 
 func (a *App) InitChain(_ context.Context, req *abcitypes.RequestInitChain) (*abcitypes.ResponseInitChain, error) {
@@ -106,6 +114,7 @@ func (a *App) InitChain(_ context.Context, req *abcitypes.RequestInitChain) (*ab
 		return nil, err
 	}
 	a.chainID = req.ChainId
+	a.savedHeight = 0
 	a.committed = NewState(params)
 	a.committed.Time = req.Time.Unix()
 	for _, v := range req.Validators {
@@ -281,6 +290,11 @@ func (a *App) Commit(context.Context, *abcitypes.RequestCommit) (*abcitypes.Resp
 	defer a.mu.Unlock()
 	if a.working != nil {
 		a.committed, a.working = a.working, nil
+		if time.Since(a.lastSave) >= a.saveEvery {
+			if err := a.save(); err != nil { // not fatal: a restart just replays more
+				a.logger.Error("couldn't save the state", "file", a.statePath, "err", err)
+			}
+		}
 	}
 	return &abcitypes.ResponseCommit{}, nil
 }

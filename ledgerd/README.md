@@ -150,7 +150,7 @@ New query: `/validators` lists the committee, each validator's power, and the bl
 
 ## Known limits (v0)
 
-- State is in memory. Restarts replay from genesis, which is fine for testing; persistence comes later.
+- **Restarts:** the state is held in memory and saved to `<ledger home>/data/llarp-ledgerd.state` (`serve -state`) every minute and on shutdown, so a restart replays only the blocks since the last save. The first start of a version with this feature still replays the whole chain once. A damaged file, or one that another version encoded differently, is ignored and the chain is replayed. If the saved state doesn't fit the blocks (say, `data` was partly restored from a backup), CometBFT refuses to start, and the next start sets the file aside as `.state.bad` and replays. To force a full replay, stop the ledger and delete the file.
 - Health votes (reachability between snodes) aren't in yet. Liveness only covers signing ledger blocks, not routing traffic; that needs the patched llarpd (M6).
 - The committee sample is approximate (hash ÷ stake ranking) rather than an exact weighted lottery. It's deterministic and favours stake, which is enough for now.
 - Pending registrations that never fill are kept until deregistered.

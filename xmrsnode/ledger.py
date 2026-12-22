@@ -34,6 +34,8 @@ PREPARED_FILE = CONFIG_DIR / "prepared-registration.txt"
 # payments this wallet sent to payees, until their proofs are on the ledger (M7)
 PAYMENTS_FILE = CONFIG_DIR / "payments.json"
 PREPARED_PREFIX = "llarp-register:"
+# what cometbft says when llarp-ledgerd's saved state doesn't belong to its blocks
+STATE_MISFIT_RE = re.compile(r"AppHash does not match AppHash after replay|app block height \(\d+\) is (higher than core|too far below)")
 
 
 class LedgerError(Exception):
@@ -286,10 +288,41 @@ class Ledger:
         scheme = "https" if self.s["daemon_ssl"] else "http"
         return f"{scheme}://{self.s.daemon_address()}"
 
+    def saved_state(self):
+        """llarp-ledgerd's saved state. In CometBFT's data folder: the two belong together."""
+        return self.home / "data" / "llarp-ledgerd.state"
+
+    def _check_saved_state(self):
+        """If cometbft stopped because the saved state doesn't fit its blocks (they were
+        restored from a backup, say), set the state aside: the chain is then replayed from
+        its start. Without this the ledger would fail the same way at every start."""
+        if self.pids()["cometbft"] or not self.saved_state().exists():
+            return
+        log = self.home / "cometbft.log"
+        try:
+            with open(log, "rb") as f:
+                f.seek(max(0, log.stat().st_size - 262144))
+                tail = f.read().decode(errors="replace")
+        except OSError:
+            return
+        start = tail.rfind("ABCI Handshake App Info")  # only what the last start said
+        if start < 0 or not STATE_MISFIT_RE.search(tail, start):
+            return
+        pid = self.pids()["ledgerd"]
+        if pid:  # it has that state loaded, and would save it again when stopped normally
+            os.kill(pid, signal.SIGKILL)
+            deadline = time.time() + 10
+            while time.time() < deadline and self.pids()["ledgerd"]:
+                time.sleep(0.1)
+        self.saved_state().replace(self.saved_state().with_suffix(".state.bad"))
+        with open(log, "a") as f:
+            f.write("xmr-llarp-snode: set the saved state aside; replaying the chain from its start\n")
+
     def start(self, keyfile=None):
         problem = self.problem()
         if problem:
             raise LedgerError(problem)
+        self._check_saved_state()
         pids = self.pids()
         try:
             self.checker.start()
@@ -301,7 +334,8 @@ class Ledger:
             env = dict(os.environ, LEDGERD_WALLET_LOGIN=login, LEDGERD_MONEROD_LOGIN=self.s["daemon_login"])
             p = subprocess.Popen(
                 [self.s["ledgerd"], "serve", "-addr", self.s["ledger_abci"], "-monerod", self.daemon_url(), "-wallet-rpc", url,
-                 "-rpc", self.s["ledger_rpc"], "-whitelist-out", self.s["ledger_whitelist"]]
+                 "-rpc", self.s["ledger_rpc"], "-whitelist-out", self.s["ledger_whitelist"],
+                 "-state", str(self.saved_state())]
                 + (["-key", str(keyfile)] if keyfile and Path(keyfile).exists() else []),
                 stdin=subprocess.DEVNULL,
                 stdout=open(self.home / "ledgerd.log", "ab"),

@@ -193,6 +193,7 @@ python3 -m unittest discover -s tests
 The G3 network test runs six relays and two clients inside an unprivileged user and network namespace, so it needs no root and doesn't touch the real network. It takes about 6 minutes:
 
 ```sh
+python3 tests/e2e/ledger_restart.py # restarts, crashes and a damaged saved state; needs cometbft and ledgerd/bin/llarp-ledgerd
 python3 tests/e2e/g3_network.py     # needs llarpd/bin/llarpd, ledgerd/bin/llarp-ledgerd, dig
 ```
 

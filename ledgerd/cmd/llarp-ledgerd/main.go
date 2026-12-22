@@ -80,6 +80,8 @@ func serve(args []string) error {
 	rpc := fs.String("rpc", defaultRPC, "this node's CometBFT RPC (for joining the committee)")
 	watchEvery := fs.Duration("watch", 15*time.Second, "how often to scan Monero for spent stakes")
 	whitelistOut := fs.String("whitelist-out", "", "keep this file listing the ledger's snodes for llarpd ([router] ledger-whitelist)")
+	statePath := fs.String("state", "", "save the ledger's state in this file, so a restart replays only the newest blocks")
+	saveEvery := fs.Duration("save-every", time.Minute, "how often to save it (also on shutdown)")
 	fs.Parse(args)
 	if *walletLogin == "" {
 		*walletLogin = os.Getenv("LEDGERD_WALLET_LOGIN")
@@ -99,6 +101,9 @@ func serve(args []string) error {
 		logger.Error("no -monerod and -wallet-rpc: this node can't check stakes and will reject every proposal that has one")
 	}
 	a := app.New(logger, m)
+	if *statePath != "" {
+		a.PersistTo(*statePath, *saveEvery)
+	}
 	srv, err := abciserver.NewServer(*addr, "socket", a)
 	if err != nil {
 		return err
@@ -123,7 +128,11 @@ func serve(args []string) error {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-	return srv.Stop()
+	err = srv.Stop()
+	if serr := a.Save(); serr != nil {
+		logger.Error("couldn't save the state", "err", serr)
+	}
+	return err
 }
 
 // autoJoin offers this snode to the validator committee whenever it's active but not

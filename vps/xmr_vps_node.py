@@ -46,7 +46,7 @@ from xmrsnode.settings import NETWORKS  # noqa: E402
 from xmrsnode.wallet import WalletError  # noqa: E402 - the ledger's proof checker
 
 ENV = os.environ.get
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 SOCKET_PATH = Path(ENV("XMR_SOCKET", str(DATA / "run" / "ctl.sock")))
 STATE_FILE = DATA / "vps.json"
 OUR_CONF_D = "45-vps.ini"
