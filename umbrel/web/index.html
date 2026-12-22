@@ -197,6 +197,11 @@
         <span class="k">Paying now</span><span class="mono" id="g-wallet"></span>
       </div>
       <div class="err" id="g-err"></div>
+      <div id="g-exempt">
+        <div class="sub" style="margin-top:12px">SNApp servers let in here without mining. They get full access through this snode, so add only servers you trust. The ID comes from <span class="mono">xmr-snapp id</span>.</div>
+        <div id="g-exempt-list"></div>
+        <div class="row"><button onclick="exemptAdd()">Add a SNApp server</button></div>
+      </div>
       <div class="row">
         <button id="g-power" onclick="gateway()">…</button>
       </div>
@@ -288,6 +293,18 @@ async function gateway() {
   await act("/api/gateway", {on}, on ? "Starting the mining gateway (the router restarts once)" : "Mining gateway off");
 }
 
+async function exemptAdd() {
+  const id = prompt("The server's ID (from `xmr-snapp id`)");
+  if (!id) return;
+  const note = prompt("A name for it (optional)", "");
+  if (note === null) return;
+  await act("/api/exempt", {id: id.trim(), note, on: true}, "Added");
+}
+async function exemptRemove(id) {
+  if (!confirm("Remove this SNApp server? It goes offline unless another snode lets it in.")) return;
+  await act("/api/exempt", {id, on: false}, "Removed");
+}
+
 async function enforce() {
   const on = !S.router.enforced;
   const res = await act("/api/enforce", {on}, on ? "The router now uses only the ledger's snodes" : "The router no longer follows the ledger");
@@ -367,6 +384,9 @@ function render() {
   $("g-leases").textContent = (g.running ? `${g.leases_issued} issued` : "") + (g.leases_enforced ? " · checked by the router" : g.on ? " · router checks starting…" : "");
   $("g-wallet").textContent = g.wallet ? g.wallet.slice(0, 20) + "…" : "";
   $("g-err").textContent = g.on ? [g.error, g.lease_problem, g.refusing].filter(Boolean).join("; ") : "";
+  show("g-exempt", g.on);
+  $("g-exempt-list").innerHTML = Object.entries(g.exempt || {}).map(([id, note]) =>
+    `<div class="row"><span class="mono">${esc(id.slice(0, 16))}…</span> <span>${esc(note)}</span> <button onclick="exemptRemove('${esc(id)}')">Remove</button></div>`).join("");
   $("g-power").textContent = g.on ? "Turn off" : "Turn on";
   $("g-power").className = g.on ? "" : "green";
 

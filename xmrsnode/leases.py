@@ -8,6 +8,7 @@ ledger (lease_config) so the others can reach it.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -103,6 +104,42 @@ class LeaseService:
             time.sleep(0.2)
         if self.pid():
             os.kill(pid, signal.SIGKILL)
+
+    # ---- lease-exempt clients: SNApp servers this operator lets in without a lease
+
+    @property
+    def exempt_file(self):
+        return self.home / "exempt.txt"  # llarpd's [router] lease-exempt re-reads it
+
+    def exempt(self):
+        """{client's identity pubkey (hex): the operator's note}"""
+        try:
+            lines = self.exempt_file.read_text().splitlines()
+        except FileNotFoundError:
+            return {}
+        out = {}
+        for line in lines:
+            pubkey, _, note = line.strip().partition(" ")
+            pubkey = pubkey.lower()
+            if re.fullmatch(r"[0-9a-f]{64}", pubkey):
+                out[pubkey] = note.strip()
+        return out
+
+    def set_exempt(self, pubkey, on, note=""):
+        """Give a client full access through this snode without a lease, or stop that."""
+        pubkey = str(pubkey or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", pubkey):
+            raise LeaseError("give the server's ID: 64 hex characters, from `xmr-snapp id`")
+        clients = self.exempt()
+        if on:
+            clients[pubkey] = " ".join(str(note or "").split())[:80]
+        elif clients.pop(pubkey, None) is None:
+            raise LeaseError("that ID isn't on the list")
+        self.home.mkdir(parents=True, exist_ok=True)
+        tmp = self.exempt_file.with_suffix(".tmp")
+        tmp.write_text("".join(f"{k} {v}".rstrip() + "\n" for k, v in clients.items()))
+        tmp.replace(self.exempt_file)
+        return clients
 
     def _http(self, method, path, body=None):
         req = urllib.request.Request(f"http://{self.s['leases_listen']}{path}", method=method,

@@ -1,12 +1,13 @@
 # llarpd, patched for the snode ledger (M6) and access leases (G3)
 
-It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus five patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
+It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus six patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
 
 - [`patches/0001-ledger-whitelist.patch`](patches/0001-ledger-whitelist.patch) (M6, about 95 lines): a relay built from this folder **uses only snodes the LLARP snode ledger lists**.
 - [`patches/0002-access-leases.patch`](patches/0002-access-leases.patch) (G3, about 1,200 lines, most of it the new `llarp/router/lease_gate.cpp`): **a client's paths need a current access lease**, except paths straight to a mining gateway. See [Access leases (G3)](#access-leases-g3).
 - [`patches/0003-lease-gateways.patch`](patches/0003-lease-gateways.patch) (G4, about 170 lines): a client option, `lease-gateway`, so that **without a lease only sessions to the gateway build paths**.
 - [`patches/0004-lease-free-rebuild.patch`](patches/0004-lease-free-rebuild.patch) (about 10 lines): **a gateway session whose path dies without a lease builds a fresh lease-free path**, instead of rebuilding the old one.
 - [`patches/0005-peer-address.patch`](patches/0005-peer-address.patch) (about 50 lines): a client option, `peer-address=<snode>=<ip[:port]>`, to **reach a snode at another address** than its router contact's, e.g. a snode on your own network when the home router can't loop back to its public address. Relays ignore it.
+- [`patches/0006-lease-exempt.patch`](patches/0006-lease-exempt.patch) (about 180 lines): **a relay lets the clients its operator lists in without a lease** (`[router] lease-exempt=<file>`). See [Lease-exempt clients](#lease-exempt-clients).
 
 ## The ledger whitelist (M6)
 
@@ -57,6 +58,15 @@ xmr-snodectl leases start          # the lease service
 xmr-snodectl leases enforce on     # adds conf.d/61-xmr-leases.ini; needs ledger enforcement and this build
 # then restart the router
 ```
+
+## Lease-exempt clients
+
+A SNApp server (xmr-llarp-snapp) has to stay reachable whether or not it mines. The operator of a snode can let one in without a lease:
+
+- **Relay:** `[router] lease-exempt=<file>`, one client identity pubkey (hex) per line, then an optional note. Those clients get full access at this relay, as if they always held a lease. No file means nobody is exempt. It's re-read when it changes, and a client taken off it loses its paths within seconds. `leases enforce on` sets it to `exempt.txt` in the lease service's folder; `xmr-snodectl leases exempt|unexempt <ID>` edits it.
+- **Client:** `[network] identity-key=<file>` keeps the router identity that's listed (clients otherwise make a new one at every start). `exempt-edge=<snode>.snode`, repeatable, names the relays that list it. The client stays connected to all of them, and every path starts at one that's connected.
+
+The list is each operator's own: it isn't on the ledger, and other relays don't see it. **Whoever holds a listed key has free access through that relay**, so list only servers you trust.
 
 ## Build
 

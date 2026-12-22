@@ -107,6 +107,15 @@ xmr-snode router bootstrap   # writes the bootstrap file XMR LLARP Clients start
 Turning it on also makes the relay use only the ledger's snodes and check clients' access
 leases, and gives it a tun interface (`xmrsnode0`, `10.68.0.1/16`).
 
+A SNApp server (xmr-llarp-snapp) can be let in without mining. It gets full access through this
+snode, so add only servers you trust:
+
+```sh
+xmr-snode router exempt ID --note "my site"   # the ID is from `xmr-snapp id`
+xmr-snode router exempt                       # list them
+xmr-snode router unexempt ID
+```
+
 ## Remote Monero nodes
 
 ```sh

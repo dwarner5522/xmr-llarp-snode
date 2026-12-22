@@ -342,6 +342,7 @@ def tick_gateway():
             ctl.set_lease_enforcement(True)
             log("the router now checks clients' access leases")
             restart = True
+        restart = ctl.update_lease_conf() or restart
         if restart:
             r.stop()
             reset("router")
@@ -467,6 +468,7 @@ def gateway_status():
         "lease_problem": st.get("lease_problem"),
         "leases_running": leases["running"],
         "leases_enforced": ctl.leases_enforced(),
+        "exempt": ctl.leases.exempt(),
         "sidechain": ctl.settings["gateway_sidechain"],
         "error": backoff.get("gateway", {}).get("error") or ("; ".join(problems) or None),
     }
@@ -605,6 +607,13 @@ def api(method, path, body):
         else:
             gateway_stop()
             log("mining gateway turned off")
+    elif path == "/api/exempt":
+        on = bool(body.get("on"))
+        if ctl.set_exempt(body.get("id"), on, body.get("note")):
+            ctl.router.stop()  # the watchdog starts it again with the new setting
+            reset("router")
+        result = {"exempt": ctl.leases.exempt()}
+        log(f"SNApp server {str(body.get('id')).strip()[:12]}… {'needs no lease here' if on else 'needs a lease again'}")
     elif path == "/api/enforce":
         if not body.get("on") and state["gateway_on"]:
             raise ValueError("turn the mining gateway off first: its lease checks need the ledger's snode list")

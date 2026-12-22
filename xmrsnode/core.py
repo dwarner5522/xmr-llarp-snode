@@ -99,12 +99,32 @@ class SnodeController:
         if not self.leases.pid():
             raise LedgerError("start the lease service first (xmr-snodectl leases start)")
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(
-            "# written by xmr-snodectl (leases enforce on): client paths need an access lease\n"
-            "[router]\n"
-            f"lease-service={self.settings['leases_listen']}\n"
-        )
+        f.write_text(self._lease_conf())
         return version
+
+    def _lease_conf(self):
+        conf = ("# written by xmr-snodectl (leases enforce on): client paths need an access lease\n"
+                "[router]\n"
+                f"lease-service={self.settings['leases_listen']}\n")
+        if "lease-exempt" in self._llarpd_strings():  # an older build stops at an unknown option
+            conf += f"lease-exempt={self.leases.exempt_file}\n"
+        return conf
+
+    def update_lease_conf(self):
+        """Bring the lease settings up to this version. True if the router has to restart."""
+        f = self.lease_enforce_file()
+        if not f.exists() or f.read_text() == self._lease_conf():
+            return False
+        f.write_text(self._lease_conf())
+        return True
+
+    def set_exempt(self, pubkey, on, note=""):
+        """A client that needs no lease here (a SNApp server). True if the router has to
+        restart first (its settings are from before lease-exempt)."""
+        if on and "lease-exempt" not in self._llarpd_strings():
+            raise LedgerError("the patched llarpd can't exempt clients yet: rebuild it (llarpd/build.sh)")
+        self.leases.set_exempt(pubkey, on, note)
+        return self.update_lease_conf()
 
     def _llarpd_strings(self):
         try:

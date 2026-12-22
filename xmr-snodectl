@@ -481,6 +481,14 @@ def cmd_leases(ctl, args):
             print(f"lease checks on ({version}): restart the router to apply")
         else:
             print("lease checks off: restart the router to apply")
+    elif args.action in ("exempt", "unexempt"):
+        if args.file:
+            restart = ctl.set_exempt(args.file, args.action == "exempt", args.note)
+            print("restart the router to apply" if restart else "the router picks it up within seconds")
+        for pubkey, note in ls.exempt().items():
+            print(f"  {pubkey} {note}")
+        if not ls.exempt():
+            print("every client needs a lease")
     elif args.action == "check":
         if not args.file:
             raise LeaseError("check needs a lease file (lease.json)")
@@ -565,8 +573,10 @@ def main():
     s.set_defaults(func=cmd_gateway)
 
     s = sub.add_parser("leases", help="the lease service: checks clients' access leases, shares claims (G2)")
-    s.add_argument("action", choices=["start", "stop", "status", "check", "enforce"])
-    s.add_argument("file", nargs="?", help="check: a lease.json to check as a client's router would; enforce: on|off (G3)")
+    s.add_argument("action", choices=["start", "stop", "status", "check", "enforce", "exempt", "unexempt"])
+    s.add_argument("file", nargs="?", help="check: a lease.json to check as a client's router would; enforce: on|off (G3); "
+                   "exempt/unexempt: a SNApp server's ID (xmr-snapp id) that needs no lease here; none: list them")
+    s.add_argument("note", nargs="?", default="", help="exempt: a note, such as the server's name")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_leases)
 

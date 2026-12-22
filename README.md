@@ -166,6 +166,8 @@ xmr-snodectl leases enforce on    # then restart the router
 
 A client's paths through this relay then need a current lease, except paths straight to a mining gateway. The router asks the lease service about each lease a client presents, and drops the client's paths when the lease runs out. Clients need the patched llarpd too (`lease-edge`, `lease-file`). See [llarpd/README.md](llarpd/README.md#access-leases-g3).
 
+**SNApp servers can be let in without a lease**, so that they stay reachable while they aren't mining: `xmr-snodectl leases exempt <ID> [note]` (the ID is from `xmr-snapp id`), `unexempt <ID>`, or `exempt` alone to list them. They get full access through this snode, so add only servers you trust.
+
 ## Umbrel
 
 [`umbrel/`](umbrel/README.md) packages the snode (relay and ledger node, no wallet) as an Umbrel app (`dwarner-xmr-llarp-snode`, port 2122) for umbrelOS 0.5.4 and 1.x, using the Umbrel's Monero Node app.

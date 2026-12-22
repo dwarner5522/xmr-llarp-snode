@@ -1,0 +1,367 @@
+XMR-LLARP: lease-exempt clients (SNApp servers)
+
+A SNApp server has to stay reachable whether or not it mines, so an operator can let chosen
+clients in without an access lease.
+
+Relay: [router] lease-exempt=<file> lists client identity pubkeys (hex, one per line). They
+get full access at this relay; everyone else still needs a lease. No file, or an empty one:
+nobody is exempt. It's re-read when it changes, and a client taken off it loses its paths.
+
+Client: [network] identity-key=<file> keeps the router identity the operator lists (clients
+otherwise make a new one at every start), and exempt-edge=<snode> (repeatable) names the
+relays that list it. Every path starts at the first of them that's connected.
+
+diff --git a/llarp/config/config.cpp b/llarp/config/config.cpp
+index 84188c72a..b5f4f0824 100644
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -271,6 +271,17 @@ namespace llarp
+             "or must go straight to a mining gateway (listed as 'gateway' in ledger-whitelist).",
+         });
+ 
++    conf.defineOption<std::string>(
++        "router",
++        "lease-exempt",
++        RelayOnly,
++        AssignmentAcceptor(m_leaseExempt),
++        Comment{
++            "XMR-LLARP: a file of clients that need no access lease at this relay, such as",
++            "SNApp servers the operator trusts. One identity pubkey (hex) per line; the rest",
++            "of the line is a note. Re-read when it changes. Needs lease-service.",
++        });
++
+     conf.defineOption<std::string>(
+         "router",
+         "contact-file",
+@@ -400,6 +411,35 @@ namespace llarp
+             "address). Every path starts there. Needs lease-file.",
+         });
+ 
++    conf.defineOption<std::string>(
++        "network",
++        "exempt-edge",
++        ClientOnly,
++        MultiValue,
++        [this](std::string value) {
++          if (value.empty())
++            return;
++          RouterID router;
++          if (not router.FromString(value))
++            throw std::invalid_argument{"bad exempt-edge value: " + value};
++          m_exemptEdges.push_back(router);
++        },
++        Comment{
++            "XMR-LLARP: a relay whose operator lists this client in lease-exempt (its .snode",
++            "address); may be given more than once, in order of preference. Every path starts",
++            "at the first one that's connected, without a lease. Needs identity-key.",
++        });
++
++    conf.defineOption<std::string>(
++        "network",
++        "identity-key",
++        ClientOnly,
++        [this](std::string value) { m_identityFile = value; },
++        Comment{
++            "XMR-LLARP: keep this client's router identity in this file (made if missing)",
++            "instead of using a new one at every start, so a relay can recognise it.",
++        });
++
+     conf.defineOption<std::string>(
+         "network",
+         "lease-file",
+diff --git a/llarp/config/config.hpp b/llarp/config/config.hpp
+index 8e9c1122f..ac59927aa 100644
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -77,6 +77,8 @@ namespace llarp
+     /// XMR-LLARP (G3): the snode's lease service (host:port); when set, client paths need
+     /// an access lease or must end at a mining gateway
+     std::string m_leaseService;
++    /// XMR-LLARP: clients that need no lease (a file the snode's operator keeps)
++    std::string m_leaseExempt;
+ 
+     /// deprecated
+     std::optional<net::ipaddr_t> PublicIP;
+@@ -124,6 +126,10 @@ namespace llarp
+     /// keeps current) and the edge relay it presents it to
+     std::optional<RouterID> m_leaseEdge;
+     fs::path m_leaseFile;
++    /// XMR-LLARP: the edges whose operators list this client as lease-exempt, by
++    /// preference, and the file with the identity they list it by
++    std::vector<RouterID> m_exemptEdges;
++    fs::path m_identityFile;
+     /// XMR-LLARP (G4): the mining gateways a lease-free client may reach (none: any)
+     std::set<RouterID> m_leaseGateways;
+     /// XMR-LLARP: where to reach given snodes instead of their contact's address (a
+diff --git a/llarp/config/key_manager.cpp b/llarp/config/key_manager.cpp
+index d6f4090ff..8df93c7b0 100644
+--- a/llarp/config/key_manager.cpp
++++ b/llarp/config/key_manager.cpp
+@@ -20,7 +20,16 @@ namespace llarp
+ 
+     if (not isSNode)
+     {
+-      CryptoManager::instance()->identity_keygen(identityKey);
++      // XMR-LLARP: a lease-exempt client keeps its identity, for the edge to recognise
++      if (const auto& file = config.network.m_identityFile; not file.empty())
++      {
++        if (not loadOrCreateKey(file, identityKey, [](llarp::SecretKey& key) {
++              CryptoManager::instance()->identity_keygen(key);
++            }))
++          return false;
++      }
++      else
++        CryptoManager::instance()->identity_keygen(identityKey);
+       CryptoManager::instance()->encryption_keygen(encryptionKey);
+       CryptoManager::instance()->encryption_keygen(transportKey);
+       return true;
+diff --git a/llarp/router/lease_gate.cpp b/llarp/router/lease_gate.cpp
+index fcccf660a..e3672c644 100644
+--- a/llarp/router/lease_gate.cpp
++++ b/llarp/router/lease_gate.cpp
+@@ -219,7 +219,7 @@ namespace llarp
+   }  // namespace
+ 
+   std::unique_ptr<LeaseGateImpl>
+-  LeaseGateImpl::Relay(AbstractRouter* r, const std::string& service)
++  LeaseGateImpl::Relay(AbstractRouter* r, const std::string& service, fs::path exemptFile)
+   {
+     std::unique_ptr<LeaseGateImpl> g{new LeaseGateImpl{r}};
+     g->m_IsRelay = true;
+@@ -231,6 +231,8 @@ namespace llarp
+     if (port == 0 or port > 65535)
+       throw std::invalid_argument{"[router]:lease-service port must be 1..65535"};
+     g->m_ServicePort = port;
++    g->m_ExemptFile = std::move(exemptFile);
++    g->LoadExempt();
+     log::info(
+         logcat,
+         "Access leases: client paths need a lease (checked by {}) or must end at a gateway",
+@@ -254,6 +256,19 @@ namespace llarp
+     return g;
+   }
+ 
++  std::unique_ptr<LeaseGateImpl>
++  LeaseGateImpl::ExemptClient(AbstractRouter* r, std::vector<RouterID> edges)
++  {
++    std::unique_ptr<LeaseGateImpl> g{new LeaseGateImpl{r}};
++    g->m_Edge = edges.at(0);
++    g->m_ExemptEdges = std::move(edges);
++    log::info(
++        logcat,
++        "Access leases: this client is exempt at {} edge(s); every path starts at one of them",
++        g->m_ExemptEdges.size());
++    return g;
++  }
++
+   void
+   LeaseGateImpl::SetGateways(std::unordered_set<RouterID> gateways)
+   {
+@@ -270,10 +285,55 @@ namespace llarp
+   bool
+   LeaseGateImpl::Leased(const RouterID& client) const
+   {
++    if (m_Exempt.count(client))
++      return true;
+     auto itr = m_Clients.find(client);
+     return itr != m_Clients.end() and itr->second.expiry > NowSec();
+   }
+ 
++  void
++  LeaseGateImpl::LoadExempt()
++  {
++    if (m_ExemptFile.empty())
++      return;
++    std::error_code ec;
++    const auto mtime = fs::last_write_time(m_ExemptFile, ec);
++    if (ec)
++    {
++      // no file: nobody is exempt
++      if (not m_Exempt.empty())
++        log::info(logcat, "The lease-exempt list is gone: every client needs a lease");
++      m_Exempt.clear();
++      m_ExemptMtime.reset();
++      return;
++    }
++    if (m_ExemptMtime and *m_ExemptMtime == mtime)
++      return;
++    std::ifstream in{m_ExemptFile.string()};
++    if (not in)
++      return;  // unreadable for now: keep the last list
++    std::unordered_set<RouterID> exempt;
++    size_t bad = 0;
++    std::string line;
++    while (std::getline(in, line))
++    {
++      std::istringstream words{line};
++      std::string id;
++      if (not(words >> id) or id[0] == '#')
++        continue;
++      PubKey pk;
++      if (id.size() != 64 or not oxenc::is_hex(id) or not pk.FromString(id))
++        bad++;
++      else
++        exempt.emplace(pk);
++    }
++    m_ExemptMtime = mtime;
++    m_Exempt = std::move(exempt);
++    log::info(logcat, "{} client(s) need no access lease here", m_Exempt.size());
++    if (bad)
++      log::warning(logcat, "Ignored {} malformed lines in {}", bad, m_ExemptFile.string());
++  }
++
+   void
+   LeaseGateImpl::Bind(const std::shared_ptr<path::TransitHop>& hop)
+   {
+@@ -479,11 +539,12 @@ namespace llarp
+       ClientTick();
+       return;
+     }
+-    // a client's paths end with its lease
++    LoadExempt();
++    // a client's paths end with its lease (or when it's taken off the exempt list)
+     const auto now = NowSec();
+     for (auto& [client, c] : m_Clients)
+     {
+-      if (c.expiry > now)
++      if (c.expiry > now or m_Exempt.count(client))
+       {
+         c.hops.erase(
+             std::remove_if(
+@@ -532,7 +593,7 @@ namespace llarp
+   bool
+   LeaseGateImpl::HaveLease() const
+   {
+-    return not m_IsRelay and m_AcceptedExpiry > NowSec();
++    return not m_IsRelay and (not m_ExemptEdges.empty() or m_AcceptedExpiry > NowSec());
+   }
+ 
+   bool
+@@ -541,9 +602,47 @@ namespace llarp
+     return not m_IsRelay and (m_Gateways.empty() or m_Gateways.count(snode) > 0);
+   }
+ 
++  void
++  LeaseGateImpl::ExemptClientTick()
++  {
++    // stay connected to every exempt edge, so another can take over at once
++    const auto now = NowSec();
++    if (now >= m_LastConnect + 5)
++    {
++      m_LastConnect = now;
++      for (const auto& edge : m_ExemptEdges)
++      {
++        if (m_Router->HasSessionTo(edge))
++          continue;
++        if (auto rc = m_Router->nodedb()->Get(edge))
++          m_Router->TryConnectAsync(*rc, 5);
++        else
++          m_Router->LookupRouter(edge, [r = m_Router](const auto& found) {
++            if (not found.empty())
++              r->TryConnectAsync(found[0], 5);
++          });
++      }
++    }
++    if (m_Router->HasSessionTo(m_Edge))
++      return;
++    for (const auto& edge : m_ExemptEdges)
++    {
++      if (not m_Router->HasSessionTo(edge))
++        continue;
++      log::info(logcat, "edge {} isn't connected; using {}", Short(m_Edge), Short(edge));
++      m_Edge = edge;
++      return;
++    }
++  }
++
+   void
+   LeaseGateImpl::ClientTick()
+   {
++    if (not m_ExemptEdges.empty())
++    {
++      ExemptClientTick();
++      return;
++    }
+     const auto now = NowSec();
+     std::error_code ec;
+     const auto mtime = fs::last_write_time(m_LeaseFile, ec);
+diff --git a/llarp/router/lease_gate_impl.hpp b/llarp/router/lease_gate_impl.hpp
+index c5dc3cd32..c4e28ddd2 100644
+--- a/llarp/router/lease_gate_impl.hpp
++++ b/llarp/router/lease_gate_impl.hpp
+@@ -23,7 +23,11 @@ namespace llarp
+    public:
+     /// a relay that checks leases with its snode's lease service (host:port)
+     static std::unique_ptr<LeaseGateImpl>
+-    Relay(AbstractRouter* r, const std::string& service);
++    Relay(AbstractRouter* r, const std::string& service, fs::path exemptFile = {});
++
++    /// a client these edges let in without a lease (their lease-exempt lists)
++    static std::unique_ptr<LeaseGateImpl>
++    ExemptClient(AbstractRouter* r, std::vector<RouterID> edges);
+ 
+     /// a client that presents the lease in leaseFile to edge
+     static std::unique_ptr<LeaseGateImpl>
+@@ -101,9 +105,16 @@ namespace llarp
+     void
+     Reply(const RouterID& client, bool ok, uint64_t expiry, const std::string& msg, std::string reason);
+ 
++    /// relay: re-read the lease-exempt list when it changes
++    void
++    LoadExempt();
++
+     void
+     ClientTick();
+ 
++    void
++    ExemptClientTick();
++
+     void
+     SendLease();
+ 
+@@ -117,9 +128,13 @@ namespace llarp
+     std::atomic<bool> m_SelfGateway{false};
+     std::unordered_map<RouterID, ClientState> m_Clients;
+     uint64_t m_LastPrune = 0;
++    fs::path m_ExemptFile;
++    std::optional<fs::file_time_type> m_ExemptMtime;
++    std::unordered_set<RouterID> m_Exempt;  // clients that need no lease here
+ 
+     // client
+     RouterID m_Edge;
++    std::vector<RouterID> m_ExemptEdges;  // not empty: no lease needed; m_Edge is one of these
+     fs::path m_LeaseFile;
+     std::optional<fs::file_time_type> m_LeaseMtime;
+     std::optional<Lease> m_Lease;  // the latest lease from the file
+diff --git a/llarp/router/router.cpp b/llarp/router/router.cpp
+index 943c44a86..8affccf99 100644
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -268,7 +268,15 @@ namespace llarp
+       if (not whitelistRouters)
+         throw std::runtime_error{
+             "[router]:lease-service needs [router]:ledger-whitelist (it names the gateways)"};
+-      m_leaseGateImpl = LeaseGateImpl::Relay(this, conf.router.m_leaseService);
++      m_leaseGateImpl = LeaseGateImpl::Relay(this, conf.router.m_leaseService, conf.router.m_leaseExempt);
++    }
++    else if (not m_isServiceNode and not conf.network.m_exemptEdges.empty())
++    {
++      if (conf.network.m_leaseEdge)
++        throw std::runtime_error{"[network]:exempt-edge and [network]:lease-edge exclude each other"};
++      if (conf.network.m_identityFile.empty())
++        throw std::runtime_error{"[network]:exempt-edge needs [network]:identity-key"};
++      m_leaseGateImpl = LeaseGateImpl::ExemptClient(this, conf.network.m_exemptEdges);
+     }
+     else if (not m_isServiceNode and conf.network.m_leaseEdge)
+     {
+@@ -1188,7 +1196,9 @@ namespace llarp
+     {
+       // we are a client
+       // regenerate keys and resign rc before everything else
+-      CryptoManager::instance()->identity_keygen(_identity);
++      // (XMR-LLARP: but keep an identity from identity-key)
++      if (m_Config->network.m_identityFile.empty())
++        CryptoManager::instance()->identity_keygen(_identity);
+       CryptoManager::instance()->encryption_keygen(_encryption);
+       _rc.pubkey = seckey_topublic(identity());
+       _rc.enckey = seckey_topublic(encryption());

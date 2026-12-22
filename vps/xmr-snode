@@ -11,6 +11,7 @@ Talks to the xmr-llarp-snode service (systemd) over its control socket. Run it a
   xmr-snode nodes [check|add|remove|use|reset]   the remote Monero nodes
   xmr-snode gateway on|off|status     the mining gateway (P2Pool + stratum proxy + leases)
   xmr-snode router restart|public-ip|bootstrap|on|off
+  xmr-snode router exempt [ID]        let a SNApp server in without mining (unexempt ID: stop)
   xmr-snode logs [name] [-f]          service, router, ledger, cometbft, checker, gateway, p2pool, leases
   xmr-snode deregister                take this snode off the ledger (stakes unlock after the cooldown)
 """
@@ -508,6 +509,14 @@ def cmd_router(a):
         with open(out, "wb") as f:
             f.write(data)
         print(f"wrote {out}: XMR LLARP Clients choose it as their bootstrap file")
+    elif a.action in ("exempt", "unexempt"):
+        if a.value:
+            clients = call("POST", "/api/exempt", {"id": a.value, "on": a.action == "exempt", "note": a.note})["exempt"]
+        else:
+            clients = call("GET", "/api/status")["gateway"]["exempt"]
+        for pubkey, note in clients.items():
+            print(f"  {pubkey} {note}")
+        print(f"{len(clients)} SNApp server(s) need no lease at this snode")
     elif a.action == "enforce":
         if a.value not in ("on", "off"):
             raise Failed("xmr-snode router enforce on|off")
@@ -598,8 +607,10 @@ def main():
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("router", help="llarpd: restart, on, off, public-ip, bootstrap, enforce")
-    s.add_argument("action", choices=["restart", "on", "off", "public-ip", "bootstrap", "enforce"])
-    s.add_argument("value", nargs="?", help="public-ip: <ip>|auto; bootstrap: output file; enforce: on|off")
+    s.add_argument("action", choices=["restart", "on", "off", "public-ip", "bootstrap", "enforce", "exempt", "unexempt"])
+    s.add_argument("value", nargs="?", help="public-ip: <ip>|auto; bootstrap: output file; enforce: on|off; exempt/unexempt: a SNApp server's ID "
+                   "(from `xmr-snapp id`), or nothing to list them")
+    s.add_argument("--note", default="", help="exempt: a note, such as the server's name")
     s.add_argument("--port", type=int, help="public-ip: the UDP port")
 
     s = sub.add_parser("logs", help="show a log")

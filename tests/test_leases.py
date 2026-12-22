@@ -25,6 +25,44 @@ KEY = blindrsa.SigningKey(int(VECTORS[0]["p"], 16), int(VECTORS[0]["q"], 16))
 GW = "ab" * 32
 
 
+class ExemptTests(unittest.TestCase):
+    def test_list(self):
+        from xmrsnode.leases import LeaseError, LeaseService
+
+        ls = LeaseService({"leases_home": str(Path(tempfile.mkdtemp()) / "leases")})
+        self.assertEqual(ls.exempt(), {})
+        ls.set_exempt("AB" * 32, True, "my\nsite")  # a note can't add a line
+        ls.set_exempt("cd" * 32, True)
+        self.assertEqual(ls.exempt(), {"ab" * 32: "my site", "cd" * 32: ""})
+        self.assertEqual(ls.exempt_file.read_text(), "ab" * 32 + " my site\n" + "cd" * 32 + "\n")
+        ls.set_exempt("ab" * 32, False)
+        self.assertEqual(ls.exempt(), {"cd" * 32: ""})
+        for bad in ("", None, "ab", "zz" * 32, "ab" * 32 + "\n" + "cd" * 32):
+            with self.assertRaises(LeaseError):
+                ls.set_exempt(bad, True)
+        with self.assertRaises(LeaseError):
+            ls.set_exempt("ab" * 32, False)
+
+    def test_router_settings(self):
+        from types import SimpleNamespace
+
+        from xmrsnode.core import SnodeController as Controller
+
+        d = Path(tempfile.mkdtemp())
+        f = d / "61.ini"
+        for binary, has in ((b"lease-edge", False), (b"lease-edge lease-exempt", True)):
+            c = SimpleNamespace(settings={"leases_listen": "127.0.0.1:1"}, leases=SimpleNamespace(exempt_file=d / "e"),
+                                lease_enforce_file=lambda: f, _llarpd_strings=lambda b=binary: b.decode())
+            c._lease_conf = lambda c=c: Controller._lease_conf(c)
+            f.unlink(missing_ok=True)
+            self.assertFalse(Controller.update_lease_conf(c))  # not enforced: nothing is written
+            self.assertFalse(f.exists())
+            f.write_text("old")
+            self.assertTrue(Controller.update_lease_conf(c))
+            self.assertFalse(Controller.update_lease_conf(c))
+            self.assertEqual("lease-exempt=" in f.read_text(), has)
+
+
 class VectorTests(unittest.TestCase):
     def test_draft_vectors(self):
         for v in VECTORS:

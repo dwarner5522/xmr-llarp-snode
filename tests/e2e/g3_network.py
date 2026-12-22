@@ -52,6 +52,7 @@ MIN_HASHRATE = 100
 NRELAYS = 6
 GW, SVC, EDGE = 2, 3, 4
 RPC_PORT = 26657
+EXEMPT = False  # give each relay a lease-exempt list, r<i>/exempt.txt (xmr-llarp-snapp's test)
 
 
 def ip(i):
@@ -107,6 +108,7 @@ min-connections=6
 max-connections=60
 ledger-whitelist={work}/whitelist.txt
 lease-service=127.0.0.1:{3360 + i}
+{f'lease-exempt={d}/exempt.txt' if EXEMPT else ''}
 [network]
 type=tun
 ifname=rtun{i}
