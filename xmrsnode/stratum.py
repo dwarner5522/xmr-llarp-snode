@@ -181,7 +181,7 @@ class Client:
 class StratumProxy:
     """One upstream P2Pool connection per client; counts verified pseudo-shares."""
 
-    def __init__(self, upstream_host, upstream_port, difficulty, rotation, wallet_getter, log=print, issuer=None):
+    def __init__(self, upstream_host, upstream_port, difficulty, rotation, wallet_getter, log=print, issuer=None, passes=None):
         self.upstream = (upstream_host, upstream_port)
         self.difficulty = max(1000, int(difficulty))  # P2Pool won't go below 1000
         self.rotation = rotation
@@ -191,24 +191,37 @@ class StratumProxy:
         self.refuse = None  # a reason to turn new clients away (e.g. no payees)
         self.accepted_total = 0
         self.issuer = issuer  # LeaseIssuer, or None: no leases from this gateway
+        self.passes = passes  # passes.PassDesk, or None: mining is the only way in
 
     async def handle(self, reader, writer):
         peer = writer.get_extra_info("peername")
         client = Client(f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) else str(peer))
+        try:
+            first = await asyncio.wait_for(reader.readline(), IDLE_TIMEOUT)
+            msg = json.loads(first)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            writer.close()
+            return
+        if isinstance(msg, dict) and str(msg.get("method")).startswith("pass_"):
+            if self.passes and self.issuer:
+                await self.passes.handle(msg, reader, writer, self.issuer)
+            else:
+                await self._reply_error(writer, first, "this gateway doesn't take session passes")
+            return
         if self.refuse:
-            await self._reply_error(writer, reader, self.refuse)
+            await self._reply_error(writer, first, self.refuse)
             return
         try:
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*self.upstream, limit=MAX_LINE), 10)
         except (OSError, asyncio.TimeoutError) as e:
             self.log(f"{client.id}: p2pool unreachable: {e}")
-            await self._reply_error(writer, reader, "the mining gateway isn't ready")
+            await self._reply_error(writer, first, "the mining gateway isn't ready")
             return
         self.clients[client.id] = client
         self.log(f"{client.id} connected from {client.peer}")
         try:
             done, pending = await asyncio.wait(
-                [asyncio.ensure_future(self._from_client(client, reader, up_writer, writer)),
+                [asyncio.ensure_future(self._from_client(client, first, reader, up_writer, writer)),
                  asyncio.ensure_future(self._from_upstream(client, up_reader, writer))],
                 return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
@@ -219,19 +232,20 @@ class StratumProxy:
                 w.close()
             self.log(f"{client.id} disconnected ({client.accepted} accepted, {client.rejected} rejected)")
 
-    async def _reply_error(self, writer, reader, message):
+    async def _reply_error(self, writer, line, message):
         try:
-            line = await asyncio.wait_for(reader.readline(), 10)
-            req = json.loads(line) if line else {}
+            req = json.loads(line)
+            req = req if isinstance(req, dict) else {}
             writer.write(json.dumps({"id": req.get("id"), "jsonrpc": "2.0", "error": {"code": -1, "message": message}}).encode() + b"\n")
             await writer.drain()
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.LimitOverrunError):
             pass
         writer.close()
 
-    async def _from_client(self, client, reader, up_writer, writer):
+    async def _from_client(self, client, first, reader, up_writer, writer):
         while True:
-            line = await asyncio.wait_for(reader.readline(), IDLE_TIMEOUT)
+            line = first or await asyncio.wait_for(reader.readline(), IDLE_TIMEOUT)
+            first = None
             if not line:
                 return
             try:
@@ -390,6 +404,24 @@ class LeaseIssuer:
 
     def issue(self, client, expiry, blinded, difficulty, now=None):
         now = time.time() if now is None else now
+        res = self._sign(expiry, blinded, now, lambda: self.decide(client, difficulty, now))
+        if "result" in res:
+            client.lease_period = int(now // (self.view()["lease_seconds"] // 2))
+            client.leases += 1
+        return res
+
+    def issue_pass(self, p, expiry, blinded, now=None):
+        """A lease for an open session pass (passes.py): no hashing, one per period."""
+        now = time.time() if now is None else now
+        period = ((self.view() or {}).get("lease_seconds") or 120) // 2
+        k = int(now // period)
+        res = self._sign(expiry, blinded, now, lambda: ("one lease per period", (k + 1) * period - now) if p["period"] == k else None)
+        if "result" in res:
+            p["period"] = k
+            p["leases"] += 1
+        return res
+
+    def _sign(self, expiry, blinded, now, decide):
         v = self.view()
         if not v or not v.get("published"):
             return {"error": {"code": -2, "message": "this gateway's lease key isn't on the ledger yet"}}
@@ -397,7 +429,7 @@ class LeaseIssuer:
         want = (int(now // period) + 2) * period
         if expiry != want:
             return {"error": {"code": -2, "message": f"wrong expiry: leases issued now expire at {want}", "expiry": want}}
-        refusal = self.decide(client, difficulty, now)
+        refusal = decide()
         if refusal:
             reason, wait = refusal
             return {"error": {"code": -3, "message": reason, "retry_after": max(1, math.ceil(wait))}}
@@ -405,8 +437,6 @@ class LeaseIssuer:
             blind_sig = self.key.blind_sign(bytes.fromhex(str(blinded)), self.info(v["chain_id"], expiry))
         except (ValueError, BlindRsaError) as e:
             return {"error": {"code": -2, "message": f"bad blinded message: {e}"}}
-        client.lease_period = int(now // period)
-        client.leases += 1
         self.issued += 1
         return {"result": {"status": "OK", "gateway": self.gateway, "expiry": expiry, "blind_sig": blind_sig.hex()}}
 

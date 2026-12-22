@@ -78,6 +78,8 @@ func verifyExternal(m Monero, chainID string, params Params, p *Parsed) error {
 			}
 		}
 		return errors.New("that transaction doesn't spend that key image")
+	case p.PassClaim != nil: // the gateway checks the payment: it is the one giving access
+		return nil
 	case p.LeaseCfg != nil: // the snode key's signature is all there is
 		return nil
 	case p.Join != nil:

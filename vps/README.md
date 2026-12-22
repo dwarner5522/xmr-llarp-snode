@@ -30,8 +30,8 @@ staked and paid from your **XMR LLARP Wallet**; your stake never leaves it.
 ## Install
 
 ```sh
-wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.1.5/xmr-llarp-snode_0.1.5_amd64.deb
-sudo apt install ./xmr-llarp-snode_0.1.5_amd64.deb
+wget https://github.com/dwarner5522/xmr-llarp-snode/releases/download/vps-v0.2.0/xmr-llarp-snode_0.2.0_amd64.deb
+sudo apt install ./xmr-llarp-snode_0.2.0_amd64.deb
 ```
 
 (`arm64` for ARM servers.) The service starts at once and at every boot. The user who ran
@@ -116,6 +116,10 @@ xmr-snode router exempt                       # list them
 xmr-snode router unexempt ID
 ```
 
+**Session passes (0.2.0).** With the gateway on, clients can also pay 0.01 XMR once instead
+of mining, split equally between all active service nodes. Update every node on the ledger
+before the first pass is sold: an older one would stop agreeing with the ledger from then on.
+
 ## Remote Monero nodes
 
 ```sh
@@ -163,5 +167,5 @@ pushed. By hand, with Docker:
 
 ```sh
 cd xmr-llarp-snode
-docker buildx build -f vps/Dockerfile --build-arg VERSION=0.1.5 --target out --output type=local,dest=dist .
+docker buildx build -f vps/Dockerfile --build-arg VERSION=0.2.0 --target out --output type=local,dest=dist .
 ```

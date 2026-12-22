@@ -55,6 +55,21 @@ type Params struct {
 	MinHashrate        uint64 `json:"min_hashrate"`
 	LeaseSeconds       int64  `json:"lease_seconds"`
 	PseudoShareSeconds int64  `json:"pseudo_share_seconds"`
+
+	// what a session pass costs (piconero); 0 = DefaultPassPrice. Left out of the state
+	// when 0, so a ledger older than passes still replays to the same app hashes.
+	PassPrice uint64 `json:"pass_price,omitempty"`
+}
+
+// DefaultPassPrice: 0.01 XMR for access without mining until the client disconnects
+// (decided 2026-12-22).
+const DefaultPassPrice = Atomic / 100
+
+func (p Params) PassCost() uint64 {
+	if p.PassPrice == 0 {
+		return DefaultPassPrice
+	}
+	return p.PassPrice
 }
 
 // DefaultParams: 50 XMR, operator at least 25 %, at most 10 contributors (decided
@@ -292,6 +307,16 @@ type State struct {
 	Schedule []PayeeEpoch      `json:"schedule"`
 	Payments []Payment         `json:"payments"`
 	Rewards  map[string]uint64 `json:"rewards"`
+
+	// Monero txid -> the session pass it paid for. Absent until the first claim, so
+	// history from before passes keeps its app hashes.
+	Passes map[string]PassClaim `json:"passes,omitempty"`
+}
+
+type PassClaim struct {
+	Session string `json:"session"`
+	Gateway string `json:"gateway"`
+	Height  int64  `json:"height"` // ledger block
 }
 
 func NewState(p Params) *State {

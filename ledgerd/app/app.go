@@ -308,7 +308,8 @@ func view(st *State, sn *Snode) SnodeView {
 }
 
 // Query paths: /state, /params, /snodes, /snode/<pubkey>, /payees, /schedule, /payments,
-// /rewards/<address>, /validators, /keyimage/<hex>, /leases.
+// /rewards/<address>, /validators, /keyimage/<hex>, /leases,
+// /pass/<txid>.
 func (a *App) Query(_ context.Context, req *abcitypes.RequestQuery) (*abcitypes.ResponseQuery, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -378,7 +379,13 @@ func (a *App) Query(_ context.Context, req *abcitypes.RequestQuery) (*abcitypes.
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i]["snode"].(string) < list[j]["snode"].(string) })
 		v = map[string]any{"chain_id": a.chainID, "min_hashrate": st.Params.MinHashrate, "lease_seconds": st.Params.LeaseSeconds,
-			"pseudo_share_seconds": st.Params.PseudoShareSeconds, "snodes": list}
+			"pseudo_share_seconds": st.Params.PseudoShareSeconds, "pass_price": st.Params.PassCost(), "snodes": list}
+	case strings.HasPrefix(req.Path, "/pass/"):
+		c, ok := st.Passes[strings.TrimPrefix(req.Path, "/pass/")]
+		if !ok {
+			return &abcitypes.ResponseQuery{Code: CodeRejected, Log: "no pass was claimed with that transaction", Height: st.Height}, nil
+		}
+		v = c
 	case strings.HasPrefix(req.Path, "/keyimage/"):
 		ki := strings.TrimPrefix(req.Path, "/keyimage/")
 		v = map[string]any{"snode": st.KeyImages[ki], "cooldown_until": st.Cooldown[ki]}
@@ -620,6 +627,24 @@ func apply(st *State, p *Parsed) (uint32, string) {
 		}
 		sn.LeaseKey, sn.Gossip, sn.LeaseNonce = b.LeaseKey, b.Gossip, b.Nonce
 		return CodeOK, "lease configuration set"
+
+	case p.PassClaim != nil:
+		b := p.PassClaim
+		sn, ok := st.Snodes[b.SnodePubkey]
+		switch {
+		case !ok || sn.Status != StatusActive:
+			return CodeRejected, "only active snodes give session passes"
+		case sn.LeaseKey == "":
+			return CodeRejected, "this snode has no lease key, so it can't give access"
+		}
+		if _, used := st.Passes[b.TxID]; used {
+			return CodeRejected, "that transaction already paid for a session pass"
+		}
+		if st.Passes == nil {
+			st.Passes = map[string]PassClaim{}
+		}
+		st.Passes[b.TxID] = PassClaim{Session: b.Session, Gateway: b.SnodePubkey, Height: st.Height}
+		return CodeOK, "session pass claimed"
 
 	case p.Anchor != nil:
 		if p.Anchor.Height <= st.Anchor.Height {

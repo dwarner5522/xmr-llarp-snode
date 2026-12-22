@@ -168,6 +168,17 @@ A client's paths through this relay then need a current lease, except paths stra
 
 **SNApp servers can be let in without a lease**, so that they stay reachable while they aren't mining: `xmr-snodectl leases exempt <ID> [note]` (the ID is from `xmr-snapp id`), `unexempt <ID>`, or `exempt` alone to list them. They get full access through this snode, so add only servers you trust.
 
+## Session passes
+
+Instead of mining, a client can pay `pass_price` (0.01 XMR) once and get leases until it
+disconnects. The payment is one Monero transaction, split equally over the active service
+nodes and then by each one's stake; no node holds money for others. The gateway checks
+the payment proofs with its own `monero-wallet-rpc`, and records the transaction on the
+ledger (`pass_claim`), where each counts once. `xmrsnode/passes.py` describes the exchange.
+
+**Upgrading:** every validator needs a version with `pass_claim` before the first pass is
+sold; an older one would disagree about the ledger from then on.
+
 ## Umbrel
 
 [`umbrel/`](umbrel/README.md) packages the snode (relay and ledger node, no wallet) as an Umbrel app (`dwarner-xmr-llarp-snode`, port 2122) for umbrelOS 0.5.4 and 1.x, using the Umbrel's Monero Node app.

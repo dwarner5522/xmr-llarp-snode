@@ -73,6 +73,30 @@ func leaseConfig(args []string) error {
 	return broadcast(*rpc, tx)
 }
 
+// passClaim records that a Monero transaction paid for one session pass at this gateway.
+func passClaim(args []string) error {
+	fs := flag.NewFlagSet("pass-claim", flag.ExitOnError)
+	keyPath := fs.String("key", "", "llarpd identity key file (the gateway snode signs)")
+	txid := fs.String("txid", "", "the Monero transaction that paid")
+	session := fs.String("session", "", "the session (sha256 of the client's secret, hex)")
+	rpc := fs.String("rpc", defaultRPC, "CometBFT RPC")
+	fs.Parse(args)
+	priv, err := loadKey(*keyPath)
+	if err != nil {
+		return err
+	}
+	chainID, err := chainID(*rpc)
+	if err != nil {
+		return err
+	}
+	pk := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	tx, err := app.KeySignedTx(chainID, app.TxPassClaim, app.PassClaimBody{SnodePubkey: pk, TxID: *txid, Session: *session}, priv)
+	if err != nil {
+		return err
+	}
+	return broadcast(*rpc, tx)
+}
+
 func leasesServe(args []string) error {
 	fs := flag.NewFlagSet("leases-serve", flag.ExitOnError)
 	keyPath := fs.String("key", "", "llarpd identity key file (signs this snode's lease claims)")

@@ -51,7 +51,7 @@ var commands = map[string]func([]string) error{
 	"contribute": contribute, "withdraw": withdraw, "deregister": deregister, "stake-spent": stakeSpent, "query": query,
 	"pay": pay, "prove-payment": provePayment,
 	"validator-key": validatorKey,
-	"lease-config":  leaseConfig, "leases-serve": leasesServe,
+	"lease-config":  leaseConfig, "pass-claim": passClaim, "leases-serve": leasesServe,
 }
 
 func main() {
@@ -65,7 +65,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: llarp-ledgerd serve|pubkey|validator-key|prepare-registration|register|contribute|withdraw|deregister|stake-spent|pay|prove-payment|query|lease-config|leases-serve [flags]")
+	fmt.Fprintln(os.Stderr, "usage: llarp-ledgerd serve|pubkey|validator-key|prepare-registration|register|contribute|withdraw|deregister|stake-spent|pay|prove-payment|query|lease-config|pass-claim|leases-serve [flags]")
 	os.Exit(2)
 }
 

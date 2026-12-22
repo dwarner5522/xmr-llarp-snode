@@ -29,10 +29,12 @@ from pathlib import Path
 
 from .daemon import check, is_local
 from .ledger import CometRpc, LedgerError
+from .passes import PassDesk, PassError
 from .rpc import MoneroRpc
 from .blindrsa import BlindRsaError, SigningKey, public_hex
 from .settings import Settings, read_json, write_json
 from .stratum import LeaseIssuer, PayoutRotation, StratumProxy, send_console_command
+from .wallet import Wallet, WalletError
 
 STOP_TIMEOUT = 20
 SIDECHAINS = ("main", "mini", "nano")
@@ -66,6 +68,7 @@ def lease_view(query, me, key_hex, settings):
             "min_hashrate": int(q.get("min_hashrate") or settings["min_hashrate"]),
             "lease_seconds": int(q.get("lease_seconds") or 120),
             "pseudo_share_seconds": int(q.get("pseudo_share_seconds") or settings["pseudo_share_seconds"]),
+            "pass_price": int(q.get("pass_price") or 0),  # 0: a ledger from before passes
             "active": mine is not None,
             "published": bool(mine and key_hex and mine.get("lease_key") == key_hex)}
 
@@ -258,6 +261,7 @@ class Gateway:
         # leases: the gateway runs without them (mining still pays the payees), but says why
         state["lease_problem"] = self.publish_lease_key()
         state["snode"] = snode_pubkey_of(self.identity_key) if self.identity_key and Path(self.identity_key).is_file() else None
+        state["identity_key"] = str(self.identity_key) if state["snode"] else None  # signs pass claims
         write_json(self.state_file, state)
         if not pids["p2pool"]:
             (self.api_dir / "local").mkdir(parents=True, exist_ok=True)
@@ -375,10 +379,56 @@ class GatewayService:
         difficulty = pseudo_difficulty(self.leases or settings)
         host, port = split_hostport(settings["gateway_p2pool_stratum"])
         issuer = LeaseIssuer(key, self.snode, lambda: self.leases, log=self.log) if key and self.snode else None
-        self.proxy = StratumProxy(host, port, difficulty, self.rotation, lambda: self.wallet, log=self.log, issuer=issuer)
+        self.proxy = StratumProxy(host, port, difficulty, self.rotation, lambda: self.wallet, log=self.log, issuer=issuer,
+                                  passes=self._pass_desk(state.get("identity_key")) if issuer else None)
         self.payee_error = None
         self.switches = 0
         self.started = time.time()
+
+    def _pass_desk(self, identity_key):
+        """Session passes: payments are checked with the ledger's proof-checking wallet
+        service, and claimed on the ledger with the snode's key."""
+        if not identity_key:
+            return None
+        checker = Wallet(self.s, role="checker")
+        rpc = CometRpc(self.s["ledger_rpc"], timeout=10)
+
+        def check_proof(txid, address, message, proof):
+            try:
+                return checker.call("check_tx_proof", txid=txid, address=address, message=message, signature=proof)
+            except WalletError as e:
+                self.log(f"checking a pass payment: {e}")
+                raise PassError("the gateway can't check the payment yet", retry_after=10) from None
+
+        def snodes():
+            try:
+                return rpc.query("/snodes")
+            except LedgerError:
+                raise PassError("the gateway can't reach the ledger right now", retry_after=10) from None
+
+        def claim(txid, session):
+            try:
+                have = rpc.query("/pass/" + txid)
+                if have is None:
+                    out = subprocess.run([self.s["ledgerd"], "pass-claim", "-key", identity_key, "-txid", txid,
+                                          "-session", session, "-rpc", self.s["ledger_rpc"]],
+                                         capture_output=True, text=True, timeout=120)
+                    have = rpc.query("/pass/" + txid)
+            except (LedgerError, OSError, subprocess.TimeoutExpired) as e:
+                self.log(f"claiming a pass: {e}")
+                raise PassError("the gateway can't reach the ledger right now", retry_after=10) from None
+            if have is None:
+                self.log(f"claiming a pass: {(out.stderr or out.stdout).strip()}")
+                raise PassError("the ledger hasn't recorded the pass yet", retry_after=10)
+            if have != {**have, "session": session, "gateway": self.snode}:
+                raise PassError("that payment was already used for another session")
+
+        return PassDesk(self.g.home / "passes.json", self.snode, lambda: self.leases, snodes, check_proof, claim, log=self.log)
+
+    async def pass_loop(self):
+        while self.proxy.passes:
+            await self.proxy.passes.tick()
+            await asyncio.sleep(5)
 
     def log(self, msg):
         print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
@@ -440,6 +490,7 @@ class GatewayService:
                 "leases": {"issuing": bool(self.proxy.issuer and self.leases and self.leases["published"]),
                            "issued": self.proxy.issuer.issued if self.proxy.issuer else 0,
                            "lease_seconds": (self.leases or {}).get("lease_seconds")},
+                "passes": self.proxy.passes.status() if self.proxy.passes else None,
             })
             await asyncio.sleep(5)
 
@@ -452,7 +503,8 @@ class GatewayService:
         stop = loop.create_future()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, lambda: stop.done() or stop.set_result(None))
-        tasks = [asyncio.ensure_future(self.rotate_loop()), asyncio.ensure_future(self.status_loop())]
+        tasks = [asyncio.ensure_future(self.rotate_loop()), asyncio.ensure_future(self.status_loop()),
+                 asyncio.ensure_future(self.pass_loop())]
         await stop
         server.close()
         for t in tasks:

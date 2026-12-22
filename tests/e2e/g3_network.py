@@ -148,13 +148,13 @@ level=info
 # ---------------------------------------------------------------- the ledger's /leases
 
 
-def serve_ledger(view):
+def serve_ledger(view, snodes=()):
     class H(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             path = req.get("params", {}).get("path")
-            if path == "/leases":
-                resp = {"code": 0, "value": base64.b64encode(json.dumps(view).encode()).decode()}
+            if path in ("/leases", "/snodes"):
+                resp = {"code": 0, "value": base64.b64encode(json.dumps(view if path == "/leases" else snodes).encode()).decode()}
             else:
                 resp = {"code": 1, "log": f"no {path} here"}
             body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": {"response": resp}}).encode()
@@ -246,10 +246,11 @@ def count(work, name, pattern):
 
 
 async def start_network(llarpd, ledgerd, work, procs, upstream=None, difficulty=1000,
-                        min_hashrate=MIN_HASHRATE, lease_seconds=LEASE_SECONDS, pss=PSS):
+                        min_hashrate=MIN_HASHRATE, lease_seconds=LEASE_SECONDS, pss=PSS, passes=None):
     """The private network: relays with lease services, the ledger stand-in, the gateway's
     stratum proxy (on relay GW's tun address, port 3340) and a plain service (relay SVC,
-    port 8080). upstream: the proxy's pool (host, port); a FakeP2Pool if None. Returns
+    port 8080). upstream: the proxy's pool (host, port); a FakeP2Pool if None. passes:
+    makes the gateway's pass desk, from (gateway pubkey, view, snodes). Returns
     what callers need (also used by xmr-llarp-client's G4 test)."""
 
     # the network
@@ -282,7 +283,10 @@ async def start_network(llarpd, ledgerd, work, procs, upstream=None, difficulty=
     key = blindrsa.SigningKey(*(int(json.loads((ROOT / "tests/data/pbrsa_vectors.json").read_text())["vectors"][0][k], 16) for k in "pq"))
     view = {"chain_id": CHAIN, "min_hashrate": min_hashrate, "lease_seconds": lease_seconds, "pseudo_share_seconds": pss,
             "snodes": [{"snode": pk[i], "lease_key": blindrsa.public_hex(key.n) if i == GW else "", "gossip": f"{ip(i)}:3346"} for i in pk]}
-    serve_ledger(view)
+    snodes = [{"pubkey": pk[i], "status": "active", "split": [{"address": f"wallet-{i}", "ppm": 1_000_000}]} for i in pk]
+    if passes:
+        view["pass_price"] = 10**10
+    serve_ledger(view, snodes)
     for i in pk:
         procs.start(f"leases{i}", [ledgerd, "leases-serve", "-key", str(work / f"r{i}" / "identity.key"),
                                    "-listen", f"127.0.0.1:{3360 + i}", "-gossip-listen", f"{ip(i)}:3346",
@@ -300,9 +304,11 @@ async def start_network(llarpd, ledgerd, work, procs, upstream=None, difficulty=
         upstream = ("127.0.0.1", pool.sockets[0].getsockname()[1])
     rot = PayoutRotation()
     rot.set_payees(1, RotationTests.payees)
-    gview = {k: view[k] for k in ("chain_id", "min_hashrate", "lease_seconds", "pseudo_share_seconds")} | {"published": True}
+    gview = {k: view[k] for k in ("chain_id", "min_hashrate", "lease_seconds", "pseudo_share_seconds")} | {
+        "published": True, "pass_price": view.get("pass_price", 0)}
     issuer = LeaseIssuer(key, pk[GW], lambda: gview, log=lambda m: log(f"gateway: {m}"))
-    proxy = StratumProxy(upstream[0], upstream[1], difficulty, rot, lambda: A, log=lambda m: None, issuer=issuer)
+    proxy = StratumProxy(upstream[0], upstream[1], difficulty, rot, lambda: A, log=lambda m: None, issuer=issuer,
+                         passes=passes(pk[GW], gview, snodes) if passes else None)
 
     async def svc(r, w):
         while await r.readline():

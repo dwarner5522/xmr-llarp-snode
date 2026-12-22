@@ -24,6 +24,7 @@ const (
 	TxHealthVote    = "health_vote"    // later
 	TxPaymentProof  = "payment_proof"  // anyone: a payer's Monero tx proofs that a payee snode's contributors were paid
 	TxLeaseConfig   = "lease_config"   // snode key: its lease-signing key and lease gossip address (G2)
+	TxPassClaim     = "pass_claim"     // gateway snode key: a Monero transaction paid for one session pass
 )
 
 // Tx is the envelope for every ledger transaction. Signer and Sig (the snode's LLARP
@@ -121,6 +122,15 @@ type LeaseConfigBody struct {
 	LeaseKey    string `json:"lease_key"`
 	Gossip      string `json:"gossip"`
 	Nonce       uint64 `json:"nonce"`
+}
+
+// PassClaimBody: the gateway SnodePubkey accepted Monero transaction TxID as payment for
+// the session pass Session (sha256 of the client's secret). The gateway has checked the
+// payment itself; the ledger's part is that a transaction pays for one session only.
+type PassClaimBody struct {
+	SnodePubkey string `json:"snode_pubkey"`
+	TxID        string `json:"txid"`
+	Session     string `json:"session"`
 }
 
 type AnchorBody struct {
@@ -313,6 +323,7 @@ type Parsed struct {
 	Join       *ValidatorJoinBody
 	Payment    *PaymentProofBody
 	LeaseCfg   *LeaseConfigBody
+	PassClaim  *PassClaimBody
 	Entries    []ReserveProofEntry // from the reserve proof, if any
 }
 
@@ -553,6 +564,22 @@ func Parse(chainID string, params Params, raw []byte) (*Parsed, error) {
 		}
 		keySigned = true
 		p.LeaseCfg = &b
+	case TxPassClaim:
+		var b PassClaimBody
+		if err := strictUnmarshal(tx.Body, &b); err != nil {
+			return nil, err
+		}
+		if err := verifySig(chainID, TxPassClaim, tx.Body, tx.Signer, tx.Sig); err != nil {
+			return nil, err
+		}
+		if tx.Signer != b.SnodePubkey {
+			return nil, errors.New("pass_claim must be signed by the snode's own key")
+		}
+		if !hex32RE.MatchString(b.TxID) || !hex32RE.MatchString(b.Session) {
+			return nil, errors.New("txid and session must be 32 bytes of lowercase hex")
+		}
+		keySigned = true
+		p.PassClaim = &b
 	case TxHealthVote:
 		return nil, errNotYet
 	default:
