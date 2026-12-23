@@ -82,6 +82,8 @@ DEFAULT_SETTINGS = {
     # list llarp-ledgerd keeps for it
     "llarpd_patched": str(Path(__file__).resolve().parent.parent / "llarpd" / "bin" / "llarpd"),
     "ledger_whitelist": str(CONFIG_DIR / "ledger" / "whitelist.txt"),
+    # the snodes' signed router contacts, which ledger nodes swap: how the router finds them
+    "ledger_contacts": str(CONFIG_DIR / "ledger" / "contacts.signed"),
     "ledger_abci": "tcp://127.0.0.1:26668",
     # G1: the mining gateway (gateway.py). Clients mine through the stratum proxy at
     # gateway_listen; it pays this epoch's payees through the patched P2Pool, which needs a

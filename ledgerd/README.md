@@ -148,6 +148,15 @@ New query: `/validators` lists the committee, each validator's power, and the bl
 - **`/leases`** lists the active snodes' keys and gossip addresses, with the chain id and the lease parameters. It's all a router or client needs to check or request leases.
 - **`leases-serve -key identity.key -listen 127.0.0.1:3345 -gossip-listen 0.0.0.0:3346`** runs the lease service (see the snode README).
 
+## Snode contacts
+
+Snodes can only connect to snodes they have a router contact for. The ledger nodes pass these on, **beside the ledger**: contacts aren't in blocks or the app hash, so nodes with and without this can run one ledger.
+
+- **`serve -contact <self.signed>`** is this snode's own contact, re-read as llarpd renews it. **`-contacts-out <file>`** writes the known ones for llarpd's `ledger-contacts`.
+- **`/contacts`** lists them (`snode`, `updated`, `contact` in base64). **`/contacts/exchange`** also takes the asker's contacts as its data, so one side with a reachable RPC is enough for both to learn.
+- Once a minute a node asks its peers, at the RPC address each one announces. Older nodes answer "unknown path" and are skipped.
+- Only registered snodes' contacts are kept, with a valid signature by the snode's key, and only the newest of each. llarpd ignores expired ones. **They're public:** a contact holds the snode's IP address and port, as in LLARP itself.
+
 ## Known limits (v0)
 
 - **Restarts:** the state is held in memory and saved to `<ledger home>/data/llarp-ledgerd.state` (`serve -state`) every minute and on shutdown, so a restart replays only the blocks since the last save. The first start of a version with this feature still replays the whole chain once. A damaged file, or one that another version encoded differently, is ignored and the chain is replayed. If the saved state doesn't fit the blocks (say, `data` was partly restored from a backup), CometBFT refuses to start, and the next start sets the file aside as `.state.bad` and replays. To force a full replay, stop the ledger and delete the file.

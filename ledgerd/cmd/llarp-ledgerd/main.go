@@ -80,6 +80,8 @@ func serve(args []string) error {
 	rpc := fs.String("rpc", defaultRPC, "this node's CometBFT RPC (for joining the committee)")
 	watchEvery := fs.Duration("watch", 15*time.Second, "how often to scan Monero for spent stakes")
 	whitelistOut := fs.String("whitelist-out", "", "keep this file listing the ledger's snodes for llarpd ([router] ledger-whitelist)")
+	contactPath := fs.String("contact", "", "this snode's signed router contact (llarpd's self.signed), to share with the other ledger nodes")
+	contactsOut := fs.String("contacts-out", "", "keep this file of the snodes' router contacts for llarpd ([router] ledger-contacts)")
 	statePath := fs.String("state", "", "save the ledger's state in this file, so a restart replays only the newest blocks")
 	saveEvery := fs.Duration("save-every", time.Minute, "how often to save it (also on shutdown)")
 	fs.Parse(args)
@@ -117,6 +119,9 @@ func serve(args []string) error {
 	a.StartWatcher(ctx, *watchEvery)
 	if *whitelistOut != "" {
 		go writeWhitelist(ctx, a, *whitelistOut, logger)
+	}
+	if *contactPath != "" || *contactsOut != "" {
+		go keepContacts(ctx, a, *contactPath, *contactsOut, *rpc, logger)
 	}
 	if *keyPath != "" {
 		priv, err := loadKey(*keyPath)

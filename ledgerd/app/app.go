@@ -42,6 +42,7 @@ type App struct {
 	committed *State
 	working   *State // FinalizeBlock's result, swapped in by Commit
 	watcher   *SpendWatcher
+	contacts  ContactBook // how to reach the snodes; not ledger state
 
 	statePath   string // where the committed state is saved; empty: nowhere
 	saveEvery   time.Duration
@@ -323,8 +324,15 @@ func view(st *State, sn *Snode) SnodeView {
 
 // Query paths: /state, /params, /snodes, /snode/<pubkey>, /payees, /schedule, /payments,
 // /rewards/<address>, /validators, /keyimage/<hex>, /leases,
-// /pass/<txid>.
+// /pass/<txid>, /contacts, /contacts/exchange.
 func (a *App) Query(_ context.Context, req *abcitypes.RequestQuery) (*abcitypes.ResponseQuery, error) {
+	if req.Path == "/contacts" || req.Path == "/contacts/exchange" { // not ledger state: takes the lock itself
+		b, err := a.queryContacts(req.Path, req.Data)
+		if err != nil {
+			return &abcitypes.ResponseQuery{Code: CodeBadTx, Log: err.Error()}, nil
+		}
+		return &abcitypes.ResponseQuery{Code: CodeOK, Value: b}, nil
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st := a.committed

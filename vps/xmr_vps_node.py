@@ -46,7 +46,7 @@ from xmrsnode.settings import NETWORKS  # noqa: E402
 from xmrsnode.wallet import WalletError  # noqa: E402 - the ledger's proof checker
 
 ENV = os.environ.get
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 SOCKET_PATH = Path(ENV("XMR_SOCKET", str(DATA / "run" / "ctl.sock")))
 STATE_FILE = DATA / "vps.json"
 OUR_CONF_D = "45-vps.ini"
@@ -207,6 +207,7 @@ def setup():
         r.generate_config()
         log(f"generated {cfg}")
     write_router_conf()
+    ctl.update_enforce_conf()  # settings from an older version
     log(f"xmr-llarp-snode {VERSION}: network {net}; {len(node_list())} remote Monero nodes; "
         f"llarpd UDP {r.settings['public_port']}")
 

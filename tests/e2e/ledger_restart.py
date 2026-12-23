@@ -100,9 +100,9 @@ def main():
         led.init_devnet(epoch_blocks=20)
         fast(led)
         saved = led.saved_state()
-        if a.old:  # it doesn't know -state: start it without
+        if a.old:  # it doesn't know -state or the contacts: start it without
             wrap = TMP / "old-ledgerd"
-            wrap.write_text('#!/bin/bash\n# llarp-ledgerd\nargs=(); while [ $# -gt 0 ]; do [ "$1" = -state ] && shift 2 || { args+=("$1"); shift; }; done\n'
+            wrap.write_text('#!/bin/bash\n# llarp-ledgerd\nargs=(); while [ $# -gt 0 ]; do case "$1" in -state|-contact|-contacts-out) shift 2;; *) args+=("$1"); shift;; esac; done\n'
                             f'exec -a llarp-ledgerd {a.old} "${{args[@]}}"\n')
             wrap.chmod(0o755)
             over["ledgerd"] = str(wrap)

@@ -1,0 +1,137 @@
+XMR-LLARP: snode contacts from the ledger node
+
+A relay that follows the ledger only connects to the ledger's snodes, but the bootstraps it
+ships with are other relays, so two snodes could be on the ledger and never find each other.
+
+Relay: [router] ledger-contacts=<file> is a bencoded list of the snodes' signed router
+contacts, kept by llarp-ledgerd (serve -contacts-out). It's re-read when it changes. Only
+contacts of listed snodes with a good signature are used, and a newer one is never replaced.
+
+diff --git a/llarp/config/config.cpp b/llarp/config/config.cpp
+index b5f4f08..6a0b43e 100644
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -260,6 +260,17 @@ namespace llarp
+             "Leave it unset until the ledger has active snodes.",
+         });
+ 
++    conf.defineOption<std::string>(
++        "router",
++        "ledger-contacts",
++        RelayOnly,
++        AssignmentAcceptor(m_ledgerContactsFile),
++        Comment{
++            "XMR-LLARP: the signed router contacts of the ledger's snodes, written by",
++            "llarp-ledgerd (serve -contacts-out), so this relay can find snodes that none of",
++            "its bootstraps know. Re-read when it changes. Needs ledger-whitelist.",
++        });
++
+     conf.defineOption<std::string>(
+         "router",
+         "lease-service",
+diff --git a/llarp/config/config.hpp b/llarp/config/config.hpp
+index ac59927..1757c3c 100644
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -73,6 +73,8 @@ namespace llarp
+     /// XMR-LLARP: a file of the snodes the snode ledger lists (active and pending). When
+     /// set on a relay, only those relays are used (llarpd's service node whitelist).
+     std::string m_ledgerWhitelistFile;
++    /// XMR-LLARP: a file of the snodes' signed router contacts, also from the snode ledger
++    std::string m_ledgerContactsFile;
+ 
+     /// XMR-LLARP (G3): the snode's lease service (host:port); when set, client paths need
+     /// an access lease or must end at a mining gateway
+diff --git a/llarp/router/router.cpp b/llarp/router/router.cpp
+index 8affccf..918ee9e 100644
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -255,6 +255,9 @@ namespace llarp
+     whitelistRouters = conf.router.m_isRelay and not m_ledgerWhitelistFile.empty();
+     if (whitelistRouters)
+       log::info(logcat, "Using the snode ledger's whitelist from {}", m_ledgerWhitelistFile);
++    m_ledgerContactsFile = conf.router.m_ledgerContactsFile;
++    if (not m_ledgerContactsFile.empty() and not whitelistRouters)
++      throw std::runtime_error{"[router]:ledger-contacts needs [router]:ledger-whitelist"};
+ 
+     _nodedb = std::move(nodedb);
+ 
+@@ -1088,6 +1091,46 @@ namespace llarp
+       m_leaseGateImpl->SetGateways(std::move(gateways));
+   }
+ 
++  void
++  Router::ReloadLedgerContacts()
++  {
++    if (m_ledgerContactsFile.empty())
++      return;
++    std::error_code ec;
++    const auto mtime = fs::last_write_time(m_ledgerContactsFile, ec);
++    if (ec)
++      return;  // not written yet: llarp-ledgerd makes it once it has a contact
++    const bool changed = not m_ledgerContactsMtime or *m_ledgerContactsMtime != mtime;
++    if (changed)
++    {
++      BootstrapList contacts;
++      try
++      {
++        contacts.AddFromFile(m_ledgerContactsFile);
++      }
++      catch (const std::exception& e)
++      {
++        log::warning(logcat, "Can't read the snodes' contacts: {}", e.what());
++        return;  // keep the last ones
++      }
++      m_ledgerContactsMtime = mtime;
++      m_ledgerContacts = std::move(contacts);
++    }
++    for (const auto& rc : m_ledgerContacts)
++    {
++      const RouterID id{rc.pubkey};
++      if (id == RouterID{pubkey()})
++        continue;
++      // also put back a contact the nodedb dropped as stale: its snode is still on the ledger
++      const bool known = _nodedb->Has(id);
++      if (known and not changed)
++        continue;
++      // CheckRC: on the ledger's list, signed by the snode, not expired; keeps the newer one
++      if (_rcLookupHandler.CheckRC(rc) and not known)
++        log::info(logcat, "Learned how to reach {} from the snode ledger", id);
++    }
++  }
++
+   void
+   Router::SetRouterWhitelist(
+       const std::vector<RouterID>& whitelist,
+@@ -1256,7 +1299,11 @@ namespace llarp
+     {
+       // XMR-LLARP: load the ledger's list now and whenever it changes
+       ReloadLedgerWhitelist();
+-      _loop->call_every(30s, weak_from_this(), [this] { ReloadLedgerWhitelist(); });
++      ReloadLedgerContacts();
++      _loop->call_every(30s, weak_from_this(), [this] {
++        ReloadLedgerWhitelist();
++        ReloadLedgerContacts();
++      });
+ 
+       // do service node testing if we are in service node whitelist mode
+       _loop->call_every(consensus::REACHABILITY_TESTING_TIMER_INTERVAL, weak_from_this(), [this] {
+diff --git a/llarp/router/router.hpp b/llarp/router/router.hpp
+index f7a2a56..bff1c6c 100644
+--- a/llarp/router/router.hpp
++++ b/llarp/router/router.hpp
+@@ -66,6 +66,14 @@ namespace llarp
+     void
+     ReloadLedgerWhitelist();
+ 
++    /// XMR-LLARP: the snodes' contacts from the ledger node, and their last load
++    fs::path m_ledgerContactsFile;
++    std::optional<fs::file_time_type> m_ledgerContactsMtime;
++    BootstrapList m_ledgerContacts;
++
++    void
++    ReloadLedgerContacts();
++
+     /// XMR-LLARP (G3): access leases (relay: lease-service; client: lease-edge)
+     std::unique_ptr<LeaseGateImpl> m_leaseGateImpl;
+ 

@@ -62,13 +62,25 @@ class SnodeController:
         if not any(s["status"] == "active" for s in snodes):
             raise LedgerError("the ledger has no active snodes yet; enforcing now would cut this relay off")
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(
-            "# written by xmr-snodectl (ledger enforce on): use only snodes the ledger lists\n"
-            "[router]\n"
-            f"ledger-whitelist={self.settings['ledger_whitelist']}\n"
-        )
+        f.write_text(self._enforce_conf())
         self.router.set_setting("llarpd", self.settings["llarpd_patched"])
         return version
+
+    def _enforce_conf(self):
+        conf = ("# written by xmr-snodectl (ledger enforce on): use only snodes the ledger lists\n"
+                "[router]\n"
+                f"ledger-whitelist={self.settings['ledger_whitelist']}\n")
+        if "ledger-contacts" in self._llarpd_strings():  # an older build stops at an unknown option
+            conf += f"ledger-contacts={self.settings['ledger_contacts']}\n"
+        return conf
+
+    def update_enforce_conf(self):
+        """Bring the ledger settings up to this version. True if the router has to restart."""
+        f = self.enforce_file()
+        if not f.exists() or f.read_text() == self._enforce_conf():
+            return False
+        f.write_text(self._enforce_conf())
+        return True
 
     # ---- G3: the router checks clients' access leases
 

@@ -1,0 +1,28 @@
+XMR-LLARP: wake the event loop after queueing a received packet
+
+The reader threads woke the loop first and queued the packet after. A loop that woke up in
+between found nothing, and the packet waited until the next one arrived: handshakes, where
+each side waits for the other, stalled for 5 s at a time ("intro ack decrypt failed").
+
+diff --git a/llarp/ev/libuv.cpp b/llarp/ev/libuv.cpp
+index fb9d73711..ef541e082 100644
+--- a/llarp/ev/libuv.cpp
++++ b/llarp/ev/libuv.cpp
+@@ -626,7 +626,6 @@ namespace llarp::uv
+               log::debug(logcat, "UPDHandle from_ptr == nullptr");
+               continue;
+             }
+-            m_RecvWakeup->Trigger();
+             SockAddr from{*from_ptr};
+             OwnedBuffer pkt{static_cast<byte_t*>(hdr.msg_iov->iov_base), static_cast<size_t>(ret)};
+             auto result = m_Gather.tryPushBack(std::make_pair(from, std::move(pkt)));
+@@ -634,6 +633,9 @@ namespace llarp::uv
+             {
+               log::debug(logcat, "UPDHandle m_Gater has been disabled");
+             }
++            // only after the push: woken before it, the loop can find the queue empty, and the
++            // packet then waits until another one arrives
++            m_RecvWakeup->Trigger();
+           }
+           log::info(logcat, "UDP worker ended");
+         });

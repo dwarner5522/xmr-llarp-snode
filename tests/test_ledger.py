@@ -228,7 +228,16 @@ class EnforceTests(unittest.TestCase):
         self.assertIn("[router]\nledger-whitelist=" + str(self.dir / "whitelist.txt"), text)
         self.assertEqual(self.ctl.router.settings["llarpd"], self.ctl.settings["llarpd_patched"])
         self.assertTrue(self.ctl.ledger_enforced())
+        self.assertNotIn("ledger-contacts", text)  # this llarpd doesn't know it, and would stop
+        self.assertFalse(self.ctl.update_enforce_conf())
+        with open(self.ctl.settings["llarpd_patched"], "a") as f:
+            f.write("# ledger-contacts\n")
+        self.assertTrue(self.ctl.update_enforce_conf())  # after an update
+        self.assertFalse(self.ctl.update_enforce_conf())
+        self.assertIn("\nledger-contacts=" + self.ctl.settings["ledger_contacts"], self.ctl.enforce_file().read_text())
         self.ctl.set_ledger_enforcement(False)
+        self.assertFalse(self.ctl.ledger_enforced())
+        self.assertFalse(self.ctl.update_enforce_conf())  # off stays off
         self.assertFalse(self.ctl.ledger_enforced())
 
 

@@ -335,8 +335,11 @@ class Ledger:
             p = subprocess.Popen(
                 [self.s["ledgerd"], "serve", "-addr", self.s["ledger_abci"], "-monerod", self.daemon_url(), "-wallet-rpc", url,
                  "-rpc", self.s["ledger_rpc"], "-whitelist-out", self.s["ledger_whitelist"],
+                 "-contacts-out", self.s["ledger_contacts"],
                  "-state", str(self.saved_state())]
-                + (["-key", str(keyfile)] if keyfile and Path(keyfile).exists() else []),
+                # llarpd keeps its signed contact beside its identity key
+                + (["-key", str(keyfile), "-contact", str(Path(keyfile).with_name("self.signed"))]
+                   if keyfile and Path(keyfile).exists() else []),
                 stdin=subprocess.DEVNULL,
                 stdout=open(self.home / "ledgerd.log", "ab"),
                 stderr=subprocess.STDOUT,

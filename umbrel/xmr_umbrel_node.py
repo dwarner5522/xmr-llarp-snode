@@ -164,6 +164,7 @@ def setup():
         r.generate_config()
         log(f"generated {cfg}")
     write_router_conf()
+    ctl.update_enforce_conf()  # settings from an older version
     log(f"network {s['network']}; Monero node {s.daemon_address()}; llarpd UDP {r.settings['public_port']}")
 
 

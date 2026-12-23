@@ -5,7 +5,7 @@ storage:
   dataRoot: data
 category: networking
 name: XMR LLARP Snode
-version: "0.3.1"
+version: "0.3.2"
 tagline: Run an LLARP service node backed by Monero stakes
 description: >-
   Runs an XMR LLARP service node: a relay on the LLARP onion network, plus a node of the snode
@@ -34,16 +34,17 @@ description: >-
 
   Works on umbrelOS 1.0 and later and on Umbrel 0.5.4. It can run next to the LLARP app.
 releaseNotes: >-
-  Faster restarts: the ledger node now saves its state to disk every minute and when it stops, so
-  a restart continues from there instead of replaying every block since the ledger began.
+  Service nodes on the same ledger now find each other. Ledger nodes pass on each snode's signed
+  LLARP contact (its key, IP address and port), so the relays can connect even if none of their
+  bootstraps knows the others. Both snodes need this version (VPS 0.2.2 or later).
 
 
-  The first start of this version still replays the whole ledger once, which can take a while. Its
-  data can't be read until that's done. Please leave the app running meanwhile.
+  Connections come up faster: a received packet could wait for the next one, which stalled
+  connection attempts for seconds at a time.
 
 
-  Session passes came with 0.3.0: update every service node on your ledger to 0.3.0 or later
-  (VPS 0.2.0 or later) before anyone buys a pass.
+  The ledger's rules are unchanged, so nodes can be updated one at a time. Coming from a version
+  before 0.3.1, the first start replays the whole ledger once, which can take a while.
 developer: dwarner5522
 website: https://github.com/dwarner5522/xmr-llarp-snode
 dependencies:

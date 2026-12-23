@@ -194,6 +194,7 @@ The G3 network test runs six relays and two clients inside an unprivileged user 
 
 ```sh
 python3 tests/e2e/ledger_restart.py # restarts, crashes and a damaged saved state; needs cometbft and ledgerd/bin/llarp-ledgerd
+python3 tests/e2e/contacts.py       # two snodes find each other through the ledger; needs monerod, cometbft and both builds
 python3 tests/e2e/g3_network.py     # needs llarpd/bin/llarpd, ledgerd/bin/llarp-ledgerd, dig
 ```
 

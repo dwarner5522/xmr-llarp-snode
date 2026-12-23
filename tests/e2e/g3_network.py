@@ -53,6 +53,7 @@ NRELAYS = 6
 GW, SVC, EDGE = 2, 3, 4
 RPC_PORT = 26657
 EXEMPT = False  # give each relay a lease-exempt list, r<i>/exempt.txt (xmr-llarp-snapp's test)
+CONTACTS = False  # relays start as strangers: only the ledger node's contacts introduce them
 
 
 def ip(i):
@@ -109,6 +110,7 @@ max-connections=60
 ledger-whitelist={work}/whitelist.txt
 lease-service=127.0.0.1:{3360 + i}
 {f'lease-exempt={d}/exempt.txt' if EXEMPT else ''}
+{f'ledger-contacts={work}/contacts.signed' if CONTACTS else ''}
 [network]
 type=tun
 ifname=rtun{i}
@@ -118,7 +120,7 @@ bind=127.0.0.1:{15350 + i}
 [bind]
 inbound={ip(i)}:1090
 [bootstrap]
-{"seed-node=true" if i == 1 else f"add-node={work}/r1/self.signed"}
+{"seed-node=true" if i == 1 or CONTACTS else f"add-node={work}/r1/self.signed"}
 [logging]
 level=info
 """
@@ -148,13 +150,14 @@ level=info
 # ---------------------------------------------------------------- the ledger's /leases
 
 
-def serve_ledger(view, snodes=()):
+def serve_ledger(view, snodes=(), contacts=None):
     class H(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             path = req.get("params", {}).get("path")
-            if path in ("/leases", "/snodes"):
-                resp = {"code": 0, "value": base64.b64encode(json.dumps(view if path == "/leases" else snodes).encode()).decode()}
+            answers = {"/leases": view, "/snodes": snodes} | ({"/contacts": contacts()} if contacts else {})
+            if path in answers:
+                resp = {"code": 0, "value": base64.b64encode(json.dumps(answers[path]).encode()).decode()}
             else:
                 resp = {"code": 1, "log": f"no {path} here"}
             body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": {"response": resp}}).encode()
@@ -286,13 +289,37 @@ async def start_network(llarpd, ledgerd, work, procs, upstream=None, difficulty=
     snodes = [{"pubkey": pk[i], "status": "active", "split": [{"address": f"wallet-{i}", "ppm": 1_000_000}]} for i in pk]
     if passes:
         view["pass_price"] = 10**10
-    serve_ledger(view, snodes)
+
+    def contacts():
+        return [{"snode": pk[i], "updated": int(time.time() * 1000),
+                 "contact": base64.b64encode((work / f"r{i}" / "self.signed").read_bytes()).decode()} for i in pk]
+
+    serve_ledger(view, snodes, contacts if CONTACTS else None)
     for i in pk:
         procs.start(f"leases{i}", [ledgerd, "leases-serve", "-key", str(work / f"r{i}" / "identity.key"),
                                    "-listen", f"127.0.0.1:{3360 + i}", "-gossip-listen", f"{ip(i)}:3346",
                                    "-rpc", f"http://127.0.0.1:{RPC_PORT}"])
     for i in pk:
         procs.start(f"r{i}", [llarpd, "-r", str(work / f"r{i}" / "llarpd.ini")])
+
+    if CONTACTS:  # as llarp-ledgerd writes them, while the relays are running
+        await asyncio.sleep(5)
+        (work / "contacts.tmp").write_bytes(b"l" + b"".join(base64.b64decode(c["contact"]) for c in contacts()) + b"e")
+        (work / "contacts.tmp").replace(work / "contacts.signed")
+
+        def known(i):
+            """The relays that relay i got a contact for, from the ledger or from the relay
+            itself, when that one read the file first and connected."""
+            text = re.sub(r"\x1b\[[0-9;]*m", "", (work / f"r{i}.log").read_text(errors="replace"))
+            return set(re.findall(r"(?:Learned how to reach |session with router \[)([a-z0-9]{52})\.snode", text))
+
+        end = time.time() + 60
+        while time.time() < end and min(len(known(i)) for i in pk) < NRELAYS - 1:
+            await asyncio.sleep(1)
+        log(f"relays known to each relay: {[len(known(i)) for i in pk]}, "
+            f"straight from the ledger: {[count(work, f'r{i}', 'Learned how to reach') for i in pk]}")
+        if min(len(known(i)) for i in pk) < NRELAYS - 1:
+            raise RuntimeError("the relays didn't learn each other's contacts")
 
     # the gateway's stratum proxy (on its tun address) and the service on relay 3
     from test_gateway import A, FakeP2Pool, RotationTests

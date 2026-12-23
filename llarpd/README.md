@@ -1,6 +1,6 @@
 # llarpd, patched for the snode ledger (M6) and access leases (G3)
 
-It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus six patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
+It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.1`) plus eight patches. It speaks the same protocol as other 0.11.1-9540db2e7 nodes and reports its version as `0.11.1-9540db2e7-xmrledger`.
 
 - [`patches/0001-ledger-whitelist.patch`](patches/0001-ledger-whitelist.patch) (M6, about 95 lines): a relay built from this folder **uses only snodes the LLARP snode ledger lists**.
 - [`patches/0002-access-leases.patch`](patches/0002-access-leases.patch) (G3, about 1,200 lines, most of it the new `llarp/router/lease_gate.cpp`): **a client's paths need a current access lease**, except paths straight to a mining gateway. See [Access leases (G3)](#access-leases-g3).
@@ -8,6 +8,8 @@ It's upstream llarpd at commit `9540db2e7` (the version the network runs, `0.11.
 - [`patches/0004-lease-free-rebuild.patch`](patches/0004-lease-free-rebuild.patch) (about 10 lines): **a gateway session whose path dies without a lease builds a fresh lease-free path**, instead of rebuilding the old one.
 - [`patches/0005-peer-address.patch`](patches/0005-peer-address.patch) (about 50 lines): a client option, `peer-address=<snode>=<ip[:port]>`, to **reach a snode at another address** than its router contact's, e.g. a snode on your own network when the home router can't loop back to its public address. Relays ignore it.
 - [`patches/0006-lease-exempt.patch`](patches/0006-lease-exempt.patch) (about 180 lines): **a relay lets the clients its operator lists in without a lease** (`[router] lease-exempt=<file>`). See [Lease-exempt clients](#lease-exempt-clients).
+- [`patches/0007-ledger-contacts.patch`](patches/0007-ledger-contacts.patch): **a relay learns how to reach the ledger's snodes from its ledger node** (`[router] ledger-contacts=<file>`). See [Contacts from the ledger node](#contacts-from-the-ledger-node).
+- [`patches/0008-receive-wakeup.patch`](patches/0008-receive-wakeup.patch) (one line moved): **a received packet no longer waits for the next one.** The reader threads woke the event loop before queueing the packet, so it could find nothing to do. Handshakes stalled for 5 s at a time ("intro ack decrypt failed").
 
 ## The ledger whitelist (M6)
 
@@ -25,6 +27,15 @@ llarpd still has the service node whitelist Oxen's blockchain used to feed: rela
 - **Turns on llarpd's built-in reachability testing** between relays, as whitelist mode always did. The results aren't sent to the ledger yet; that's future health-vote work.
 
 Clients aren't changed: a stock client can use a network of patched relays.
+
+## Contacts from the ledger node
+
+A relay that follows the ledger connects only to the ledger's snodes, but it can only find those it has a router contact for. If its bootstrap relays aren't on the ledger, it never meets the others. So `llarp-ledgerd` nodes swap the snodes' contacts (see [the ledger's README](../ledgerd/README.md#snode-contacts)) and write them to a file:
+
+- **Relay:** `[router] ledger-contacts=<file>`, a bencoded list of router contacts. It needs `ledger-whitelist`. The file is checked every 30 seconds, without a restart. Each contact must be signed by its snode, not expired, and on the ledger's list; the newer one wins.
+- `ledger enforce on` sets it, and the Umbrel and VPS packages add it when they start.
+
+[`tests/e2e/contacts.py`](../tests/e2e/contacts.py) runs it with real ledger nodes, registrations and relays.
 
 ## Access leases (G3)
 
